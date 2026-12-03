@@ -50,6 +50,13 @@ type RunSpec struct {
 	KeepAliveMinutes int
 	// Tunnel 非空时用 frpc 把 Tunnel.LocalPort 挂到 https://<CustomDomain>。
 	Tunnel *Tunnel
+	// SSHTunnel 只在 macos 模式下用：把本机 22 端口挂成 tcp 隧道。
+	SSHTunnel *Tunnel
+}
+
+// SSHURLer 由能交付 SSH 的运行时实现（目前只有 macos），hub 在 run_ack 里带上 ssh_url。
+type SSHURLer interface {
+	SSHURL(claimID string) string
 }
 
 // Tunnel 由 hub 下发：每条租约一个登记过的 id，frps 插件只放行登记过的 id。
@@ -64,11 +71,27 @@ type Tunnel struct {
 	Bandwidth    string   `json:"bandwidth"`
 	FrpcURLs     []string `json:"frpc_urls"`
 	FrpcSHA256   string   `json:"frpc_sha256"`
+	// Protocol 是 frpc 连 frps 的方式：空或 "tcp" = 直连 7000；"wss" = 走 443 的 WebSocket
+	// （NoMac 之类只放行 443 出网的机器、家宽里封了高端口的商家都要用它）。
+	Protocol string `json:"protocol,omitempty"`
+	// Type 空或 "http" = 按 CustomDomain 挂网页；"tcp" = 在 frps 上开 RemotePort（给 SSH 用）。
+	Type       string `json:"type,omitempty"`
+	RemotePort int    `json:"remote_port,omitempty"`
+	// PublicHost 是 tcp 隧道对外的主机名（不走 Cloudflare 代理的那个），回给 hub 拼 ssh 地址。
+	PublicHost string `json:"public_host,omitempty"`
 }
 
 // NewHandler returns either a Docker or Mock implementation based on the
 // requested runtime mode.
 func NewHandler(mode string, cacheDir string) Handler {
+	return NewHandlerWith(mode, cacheDir, false)
+}
+
+// NewHandlerWith 多一个 allowVirtual：macos 模式下是否允许在虚拟机里出租（只给 API 平台和内部测试用）。
+func NewHandlerWith(mode string, cacheDir string, allowVirtual bool) Handler {
+	if mode == "macos" {
+		return newMacHandler(allowVirtual, "/var/db/cloudgpu-agent")
+	}
 	if mode == "mock" {
 		return &mockHandler{tunnels: map[string]*mockTunnel{}}
 	}
@@ -335,8 +358,9 @@ func (d *dockerHandler) startFrpcTunnel(cl *claim, t *Tunnel, hostPort int) (str
 
 // openTunnel 起 frpc 并等 frps 放行。返回的 cmd 非空时由调用方负责在释放时杀掉。
 func openTunnel(t *Tunnel, hostPort int) (*exec.Cmd, string, string, error) {
-	if t.ProxyName == "" || t.CustomDomain == "" || t.ServerAddr == "" {
-		return nil, "", "", fmt.Errorf("incomplete tunnel spec")
+	cfgBody, url, err := frpcConfig(t, hostPort)
+	if err != nil {
+		return nil, "", "", err
 	}
 	bin, err := ensureFrpc(t.FrpcURLs, t.FrpcSHA256)
 	if err != nil {
@@ -346,30 +370,7 @@ func openTunnel(t *Tunnel, hostPort int) (*exec.Cmd, string, string, error) {
 	_ = os.MkdirAll(cfgDir, 0700)
 	cfgPath := filepath.Join(cfgDir, "frpc-"+t.ProxyName+".toml")
 	logPath := filepath.Join(cfgDir, "frpc-"+t.ProxyName+".log")
-	port := t.ServerPort
-	if port == 0 {
-		port = 7000
-	}
-	bw := ""
-	if t.Bandwidth != "" {
-		bw = fmt.Sprintf("transport.bandwidthLimit = %q\ntransport.bandwidthLimitMode = \"server\"\n", t.Bandwidth)
-	}
-	cfg := fmt.Sprintf(`serverAddr = %q
-serverPort = %d
-auth.method = "token"
-auth.token = %q
-transport.tls.enable = true
-loginFailExit = false
-log.to = %q
-log.level = "info"
-
-[[proxies]]
-name = %q
-type = "http"
-localIP = "127.0.0.1"
-localPort = %d
-customDomains = [%q]
-%s`, t.ServerAddr, port, t.Token, logPath, t.ProxyName, hostPort, t.CustomDomain, bw)
+	cfg := strings.Replace(cfgBody, "@LOG@", logPath, 1)
 	if err := os.WriteFile(cfgPath, []byte(cfg), 0600); err != nil {
 		return nil, "", "", fmt.Errorf("write frpc config: %w", err)
 	}
@@ -388,7 +389,6 @@ customDomains = [%q]
 		b, _ := os.ReadFile(logPath)
 		text := string(b)
 		if strings.Contains(text, "start proxy success") {
-			url := "https://" + t.CustomDomain
 			log.Printf("[runtime] tunnel up: %s -> localhost:%d", url, hostPort)
 			return cmd, cfgPath, url, nil
 		}
@@ -398,6 +398,70 @@ customDomains = [%q]
 	}
 	b, _ := os.ReadFile(logPath)
 	return cmd, cfgPath, "", fmt.Errorf("frpc did not connect within 45s: %s", lastLine(string(b)))
+}
+
+// frpcConfig 生成 frpc 配置（日志路径先占位 @LOG@），并给出对外地址：
+// http 隧道是 https://<域名>，tcp 隧道是 tcp://<PublicHost>:<RemotePort>。
+func frpcConfig(t *Tunnel, hostPort int) (string, string, error) {
+	if t.ProxyName == "" || t.ServerAddr == "" {
+		return "", "", fmt.Errorf("incomplete tunnel spec")
+	}
+	kind := t.Type
+	if kind == "" {
+		kind = "http"
+	}
+	port := t.ServerPort
+	transport := ""
+	switch t.Protocol {
+	case "", "tcp":
+		if port == 0 {
+			port = 7000
+		}
+	case "wss":
+		if port == 0 {
+			port = 443
+		}
+		transport = "transport.protocol = \"wss\"\n"
+	default:
+		return "", "", fmt.Errorf("unknown tunnel protocol %q", t.Protocol)
+	}
+	bw := ""
+	if t.Bandwidth != "" {
+		bw = fmt.Sprintf("transport.bandwidthLimit = %q\ntransport.bandwidthLimitMode = \"server\"\n", t.Bandwidth)
+	}
+	var proxy, url string
+	switch kind {
+	case "http":
+		if t.CustomDomain == "" {
+			return "", "", fmt.Errorf("incomplete tunnel spec")
+		}
+		proxy = fmt.Sprintf("customDomains = [%q]\n", t.CustomDomain)
+		url = "https://" + t.CustomDomain
+	case "tcp":
+		if t.RemotePort <= 0 || t.PublicHost == "" {
+			return "", "", fmt.Errorf("tcp tunnel needs remote_port and public_host")
+		}
+		proxy = fmt.Sprintf("remotePort = %d\n", t.RemotePort)
+		url = fmt.Sprintf("tcp://%s:%d", t.PublicHost, t.RemotePort)
+	default:
+		return "", "", fmt.Errorf("unknown tunnel type %q", kind)
+	}
+	cfg := fmt.Sprintf(`serverAddr = %q
+serverPort = %d
+auth.method = "token"
+auth.token = %q
+transport.tls.enable = true
+%sloginFailExit = false
+log.to = "@LOG@"
+log.level = "info"
+
+[[proxies]]
+name = %q
+type = %q
+localIP = "127.0.0.1"
+localPort = %d
+%s%s`, t.ServerAddr, port, t.Token, transport, t.ProxyName, kind, hostPort, proxy, bw)
+	return cfg, url, nil
 }
 
 func lastLine(s string) string {

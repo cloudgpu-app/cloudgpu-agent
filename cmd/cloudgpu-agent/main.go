@@ -30,6 +30,14 @@ func (a *agentHandler) OnDockerRun(reqID string, spec runtime.RunSpec) (string, 
 	return a.rt.Run(spec)
 }
 
+// SSHURL 透传给 hub：只有 macos 运行时能交付 SSH 地址。
+func (a *agentHandler) SSHURL(claimID string) string {
+	if s, ok := a.rt.(runtime.SSHURLer); ok {
+		return s.SSHURL(claimID)
+	}
+	return ""
+}
+
 func (a *agentHandler) OnRelease(claimID string) error {
 	return a.rt.Release(claimID)
 }
@@ -40,7 +48,7 @@ func (a *agentHandler) OnPrefetch(images []string, frpcURLs []string, frpcSHA256
 
 func main() {
 	cfgPath := flag.String("config", "/etc/cloudgpu-agent/config.yaml", "path to config.yaml")
-	runtimeOverride := flag.String("runtime", "", "override config runtime: docker or mock")
+	runtimeOverride := flag.String("runtime", "", "override config runtime: docker, macos or mock")
 	flag.Parse()
 
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
@@ -69,7 +77,7 @@ func main() {
 	log.Printf("runtime=%s hub=%s heartbeat=%ds cache=%s(%dGB)",
 		cfg.Runtime, cfg.HubURL, cfg.HeartbeatSeconds, cfg.CacheDir, cfg.CacheMaxGB)
 
-	rt := runtime.NewHandler(cfg.Runtime, cfg.CacheDir)
+	rt := runtime.NewHandlerWith(cfg.Runtime, cfg.CacheDir, cfg.AllowVirtual)
 	rt.CleanupOrphans()
 	handler := &agentHandler{rt: rt}
 	client := hub.New(cfg, handler)

@@ -33,8 +33,12 @@ type Config struct {
 	// this long before we report it as available.
 	IdleWindowSeconds int `yaml:"idle_window_seconds"`
 
-	// Runtime mode: "docker" (real) or "mock" (dry-run, for control-plane tests).
+	// Runtime mode: "docker" (real GPU), "macos" (whole-Mac rental) or "mock" (dry-run, for control-plane tests).
 	Runtime string `yaml:"runtime"`
+
+	// macos 模式下是否允许在虚拟机里出租。默认 false：个人商家必须整机出租；
+	// 只有 API 平台的虚拟机和我们自己的测试虚拟机才打开。
+	AllowVirtual bool `yaml:"allow_virtual"`
 
 	// Optional persistent agent id. If blank, a new uuid is generated on
 	// first run and written back to this file so subsequent starts keep the

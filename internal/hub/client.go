@@ -16,6 +16,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/cloudgpu-app/cloudgpu-agent/internal/config"
 	"github.com/cloudgpu-app/cloudgpu-agent/internal/gpu"
+	"github.com/cloudgpu-app/cloudgpu-agent/internal/macinfo"
 	agentrt "github.com/cloudgpu-app/cloudgpu-agent/internal/runtime"
 )
 
@@ -123,6 +124,8 @@ func (c *Client) sendRegister() error {
 	var gpus []gpu.Device
 	if c.cfg.Runtime == "mock" {
 		gpus = gpu.MockScan()
+	} else if c.cfg.Runtime == "macos" {
+		// Mac 没有 NVIDIA 卡，不跑 nvidia-smi；整机信息放在 mac 字段里。
 	} else {
 		scanned, err := gpu.Scan()
 		if err != nil {
@@ -144,6 +147,11 @@ func (c *Client) sendRegister() error {
 		"version":   AgentVersion,
 		"gpus":      gpus,
 	}
+	if c.cfg.Runtime == "macos" {
+		info := macinfo.Scan()
+		payload["mac"] = info
+		payload["memory_gb"] = info.MemoryGB
+	}
 	return c.sendJSON(payload)
 }
 
@@ -158,7 +166,7 @@ func (c *Client) heartbeatLoop(ctx context.Context) error {
 			var gpus []gpu.Device
 			if c.cfg.Runtime == "mock" {
 				gpus = gpu.MockScan()
-			} else {
+			} else if c.cfg.Runtime != "macos" {
 				gpus, _ = gpu.Scan()
 			}
 			if gpus == nil {
@@ -245,6 +253,13 @@ func (c *Client) dispatch(raw []byte) {
 				spec.Tunnel = &t
 			}
 		}
+		if raw, ok := generic["ssh_tunnel"]; ok && raw != nil {
+			b, _ := json.Marshal(raw)
+			var t agentrt.Tunnel
+			if err := json.Unmarshal(b, &t); err == nil {
+				spec.SSHTunnel = &t
+			}
+		}
 		url, err := c.handler.OnDockerRun(reqID, spec)
 		ack := map[string]interface{}{
 			"type":     "run_ack",
@@ -257,6 +272,11 @@ func (c *Client) dispatch(raw []byte) {
 		} else {
 			ack["status"] = "running"
 			ack["service_url"] = url
+			if s, ok := c.handler.(interface{ SSHURL(string) string }); ok {
+				if ssh := s.SSHURL(spec.ClaimID); ssh != "" {
+					ack["ssh_url"] = ssh
+				}
+			}
 		}
 		_ = c.sendJSON(ack)
 

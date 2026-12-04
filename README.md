@@ -25,6 +25,49 @@ curl -fsSL https://cloudgpu.app/install.sh | sudo bash -s <YOUR_SUPPLIER_TOKEN>
 
 Get your token at https://cloudgpu.app/suppliers/signup.
 
+## Install (whole-Mac rental, macOS)
+
+Apple Silicon, macOS 13+, physical machine only (VMs are refused):
+
+```sh
+curl -fsSL https://cloudgpu.app/install-macos.sh | sudo bash -s <YOUR_SUPPLIER_TOKEN>
+```
+
+`scripts/install-macos.sh` installs the darwin/arm64 binary to
+`/usr/local/cloudgpu-agent/bin/cloudgpu-agent` (sha256-verified), writes
+`/etc/cloudgpu-agent/config.yaml` (mode 600, `runtime: macos`,
+`allow_virtual: false`) and the root LaunchDaemon
+`/Library/LaunchDaemons/app.cloudgpu.agent.plist` (logs to
+`/var/log/cloudgpu-agent.log`). Re-running upgrades in place, keeping the token
+and `agent_id`; it refuses while `/var/db/cloudgpu-agent/mac-claim.json` exists
+(a tenant is on the machine) unless `--force`. `scripts/uninstall-macos.sh`
+refuses on the same condition and never deletes user accounts. Both scripts take
+`--dry-run`, which prints every command instead of running it
+(`go test ./scripts/` runs them that way with stubbed `uname`/`sysctl`/`sw_vers`).
+The installer refuses until `PINNED_SHA256` in the script holds the published
+digest of `cloudgpu-agent-darwin-arm64-<version>` (or `CLOUDGPU_AGENT_SHA256` is set).
+
+Merchant guide (Chinese): [docs/macos-merchant.md](docs/macos-merchant.md).
+
+**macOS permissions: not yet verified on real hardware.**
+- Full Disk Access: TCC can deny even root access to another user's Desktop /
+  Documents / Downloads. Whether `sysadminctl -deleteUser`, run by a root
+  LaunchDaemon without Full Disk Access, can remove a tenant home that has files
+  there is unverified. If it cannot, release reports `home_still_exists` and the
+  Mac stops taking leases; the fix is to grant Full Disk Access to the agent
+  binary. The binary is only ad-hoc signed, so the grant may need repeating
+  after every upgrade.
+- Remote Login / Screen Sharing are enabled per lease with
+  `launchctl enable` + `bootstrap` of the system plists (not `systemsetup`, which
+  needs Full Disk Access on macOS 13+). The agent refuses to deliver unless ports
+  22 and 5900 are listening, so a failure is visible. Whether a **non-admin**
+  tenant can authenticate to Screen Sharing by default is an open acceptance
+  item (see the plan §6).
+- `sysadminctl -addUser` without `-adminUser` gives the tenant no SecureToken;
+  that matters only with FileVault on (the guide asks for FileVault off).
+- No interactive TCC prompt is expected (a daemon has no UI and the bridge only
+  dials loopback), but this has not been confirmed on macOS 15.
+
 ## Build from source
 
 ```sh

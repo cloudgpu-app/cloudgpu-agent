@@ -1,0 +1,429 @@
+#!/bin/bash
+# CloudGPU agent 的 macOS 安装脚本（整机出租）
+# ------------------------------------------------
+# 用法（在要出租的那台 Mac 上，用管理员账号打开「终端」）：
+#   curl -fsSL https://cloudgpu.app/install-macos.sh | sudo bash -s <SUPPLIER_TOKEN>
+#
+# 选项：
+#   --dry-run                          只打印要执行的命令，不改动这台机器（不需要 root）
+#   --force                            有租约在进行（或上一个租户还没清掉）时也照样升级
+#   --binary <文件>                    用本地的 agent 二进制，不下载（仍然校验 sha256）
+#   --allow-virtual-for-internal-test  仅限 CloudGPU 内部测试：允许在虚拟机里安装并接单
+#
+# 做的事：
+#   1. 检查：root、macOS 13 及以上、Apple 芯片（arm64）、不是虚拟机。
+#   2. 下载 darwin/arm64 的 cloudgpu-agent，校验 sha256，对不上就拒绝安装。
+#   3. 写 /etc/cloudgpu-agent/config.yaml（权限 600，runtime: macos）。
+#   4. 装到 /usr/local/cloudgpu-agent/bin/cloudgpu-agent。
+#   5. 写 LaunchDaemon /Library/LaunchDaemons/app.cloudgpu.agent.plist，以 root 运行，
+#      开机自动启动，退出自动拉起。
+#   6. launchctl bootstrap 启动，并等它连上 CloudGPU。
+#
+# 可以重复运行：已经装过的话原地升级（保留 supplier token 和 agent_id）。
+# 卸载：scripts/uninstall-macos.sh（会先确认没有租户留在这台机器上）。
+#
+# 本脚本兼容 macOS 自带的 bash 3.2：不用关联数组，不用 ${x,,}，set -u 下不展开空数组。
+
+set -euo pipefail
+
+AGENT_VERSION="0.3.0"   # 发新版时和下面的 PINNED_SHA256 一起改
+# darwin-arm64 二进制解压后的 sha256。还没发布时留空：留空就拒绝安装（未知的事实不能当成已知）。
+# 发布时：shasum -a 256 cloudgpu-agent-darwin-arm64-<版本>，填到这里。
+PINNED_SHA256=""
+ARCH_TAG="darwin-arm64"
+HUB_HOST="cloudgpu.app"
+HUB_URL="${CLOUDGPU_HUB_URL:-wss://${HUB_HOST}/api/p2p/ws}"
+# 和 Linux 安装脚本同一套发布地址：先走 dl.cloudgpu.app:7002（.gz），再走主域名 /releases/。
+AGENT_URL_BASE="${CLOUDGPU_AGENT_URL:-https://${HUB_HOST}/releases}"
+DL_DIRECT_BASE="https://dl.cloudgpu.app:7002/releases"
+
+LABEL="app.cloudgpu.agent"
+INSTALL_DIR="/usr/local/cloudgpu-agent"
+BIN_DIR="${INSTALL_DIR}/bin"
+BINARY_PATH="${BIN_DIR}/cloudgpu-agent"
+CONFIG_DIR="/etc/cloudgpu-agent"            # agent 默认读 /etc/cloudgpu-agent/config.yaml
+CONFIG_FILE="${CONFIG_DIR}/config.yaml"
+STATE_DIR="/var/db/cloudgpu-agent"          # macos 运行时的状态目录（internal/runtime/runtime.go）
+CLAIM_FILE="${STATE_DIR}/mac-claim.json"    # 有这个文件 = 有租户账号还在这台机器上
+PLIST="/Library/LaunchDaemons/${LABEL}.plist"
+LOG_FILE="/var/log/cloudgpu-agent.log"
+
+# sudo 会把 PATH 换成 secure_path；这里只在末尾补上系统目录，确保 sysctl、launchctl 等找得到。
+PATH="${PATH}:/usr/bin:/bin:/usr/sbin:/sbin"
+export PATH
+
+# ---- 输出 --------------------------------------------------------------------
+c_red()    { printf '\033[1;31m%s\033[0m\n' "$1"; }
+c_green()  { printf '\033[1;32m%s\033[0m\n' "$1"; }
+c_blue()   { printf '\033[1;34m%s\033[0m\n' "$1"; }
+c_yellow() { printf '\033[1;33m%s\033[0m\n' "$1"; }
+bar() { printf '%s\n' "============================================================"; }
+die() { c_red "错误：$1" >&2; exit 1; }
+
+usage() {
+  cat <<USAGE
+用法：sudo bash install-macos.sh <SUPPLIER_TOKEN> [选项]
+  --dry-run                          只打印要执行的命令，不改动这台机器
+  --force                            有租约在进行时也照样升级（会中断租户）
+  --binary <文件>                    用本地的 agent 二进制，不下载（仍然校验 sha256）
+  --allow-virtual-for-internal-test  仅限 CloudGPU 内部测试：允许在虚拟机里安装并接单
+USAGE
+}
+
+# ---- 参数 --------------------------------------------------------------------
+TOKEN=""
+DRY_RUN=0
+FORCE=0
+ALLOW_VIRTUAL=0
+LOCAL_BINARY=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dry-run) DRY_RUN=1 ;;
+    --force) FORCE=1 ;;
+    --allow-virtual-for-internal-test) ALLOW_VIRTUAL=1 ;;
+    --binary)
+      [ $# -ge 2 ] || die "--binary 后面要跟一个文件路径"
+      LOCAL_BINARY="$2"; shift ;;
+    --binary=*) LOCAL_BINARY="${1#--binary=}" ;;
+    -h|--help) usage; exit 0 ;;
+    -*) die "未知选项：$1（--help 查看用法）" ;;
+    *)
+      [ -z "$TOKEN" ] || die "多余的参数：$1"
+      TOKEN="$1" ;;
+  esac
+  shift
+done
+
+# 测试用：--dry-run 时可以用 CLOUDGPU_TEST_ROOT 把「读现有文件」的位置挪到一个临时目录。
+# 只影响读（现有配置、租约状态文件），打印出来的命令仍是真实路径；真正安装时一律忽略。
+ROOT=""
+if [ "$DRY_RUN" = 1 ]; then
+  ROOT="${CLOUDGPU_TEST_ROOT:-}"
+fi
+p() { printf '%s%s' "$ROOT" "$1"; }
+
+# run：真正执行，或者在 --dry-run 时只打印（带 shell 转义，复制出来就能跑）。
+run() {
+  if [ "$DRY_RUN" = 1 ]; then
+    printf '+'
+    printf ' %q' "$@"
+    printf '\n'
+  else
+    "$@"
+  fi
+}
+
+# write_file 路径 权限：从标准输入写文件。先写同目录下的临时文件再改名，写到一半不会留下半个文件。
+# --dry-run 时打印路径和内容；内容里的 token 换成 ***（token 已校验过只含字母数字 - _，可以直接放进 sed）。
+write_file() {
+  dest="$1"; mode="$2"
+  if [ "$DRY_RUN" = 1 ]; then
+    printf '+ write %s (mode %s, owner root:wheel)\n' "$dest" "$mode"
+    if [ -n "$TOKEN" ]; then
+      sed "s/${TOKEN}/***/g; s/^/|   /"
+    else
+      sed 's/^/|   /'
+    fi
+    return 0
+  fi
+  tmp="${dest}.tmp.$$"
+  ( umask 077; cat >"$tmp" )
+  chmod "$mode" "$tmp"
+  chown root:wheel "$tmp"
+  mv -f "$tmp" "$dest"
+}
+
+bar
+c_blue "  CloudGPU Agent 安装（macOS 整机出租）"
+[ "$DRY_RUN" = 1 ] && c_yellow "  --dry-run：只打印命令，不改动这台机器"
+bar
+
+# ---- 1. 环境检查 -------------------------------------------------------------
+if [ "$DRY_RUN" != 1 ] && [ "$(id -u)" != 0 ]; then
+  die "需要 root 权限运行：curl -fsSL https://${HUB_HOST}/install-macos.sh | sudo bash -s <token>"
+fi
+
+OS_UNAME="$(uname -s)"
+[ "$OS_UNAME" = "Darwin" ] || die "这个脚本只用于 macOS（检测到 ${OS_UNAME}）。Linux GPU 服务器请用 https://${HUB_HOST}/install.sh"
+
+ARCH="$(uname -m)"
+if [ "$ARCH" != "arm64" ]; then
+  # Apple 芯片上用 Rosetta 跑的终端也会报 x86_64：提示换成原生终端，但同样拒绝。
+  if [ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" = "1" ]; then
+    die "终端运行在 Rosetta（x86_64）下。请关掉「使用 Rosetta 打开」，用原生终端重新运行。"
+  fi
+  die "只支持 Apple 芯片（M 系列，arm64）的 Mac，检测到 ${ARCH}。Intel Mac 不能上架。"
+fi
+c_green "  [ok] Apple 芯片（arm64）"
+
+OS_VERSION="$(sw_vers -productVersion 2>/dev/null || true)"
+OS_MAJOR="${OS_VERSION%%.*}"
+case "$OS_MAJOR" in
+  ''|*[!0-9]*) die "读不到 macOS 版本（sw_vers 返回「${OS_VERSION}」）" ;;
+esac
+[ "$OS_MAJOR" -ge 13 ] || die "需要 macOS 13 或更新版本，当前是 ${OS_VERSION}。"
+c_green "  [ok] macOS ${OS_VERSION}"
+
+# 虚拟机判断和 agent（internal/macinfo）一致，宁严勿宽：任何一条成立就当虚拟机。
+HV_PRESENT="$(sysctl -n kern.hv_vmm_present 2>/dev/null || true)"
+HW_MODEL="$(sysctl -n hw.model 2>/dev/null || true)"
+CPU_BRAND="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || true)"
+IS_VIRTUAL=0
+if [ "$HV_PRESENT" = "1" ]; then IS_VIRTUAL=1; fi
+case "$HW_MODEL" in VirtualMac*) IS_VIRTUAL=1 ;; esac
+case "$CPU_BRAND" in *[Vv]irtual*) IS_VIRTUAL=1 ;; esac
+
+if [ "$IS_VIRTUAL" = 1 ] && [ "$ALLOW_VIRTUAL" != 1 ]; then
+  die "检测到虚拟机（hw.model=${HW_MODEL:-?}，kern.hv_vmm_present=${HV_PRESENT:-?}）。
+       个人商家必须整机出租，虚拟机不能安装。"
+fi
+if [ "$ALLOW_VIRTUAL" = 1 ]; then
+  bar
+  c_red "  !!! 警告：--allow-virtual-for-internal-test 已打开 !!!"
+  c_red "  !!! 配置里会写 allow_virtual: true，这台机器在虚拟机里也会接单。    !!!"
+  c_red "  !!! 只用于 CloudGPU 内部测试。商家的机器绝对不要用这个选项。       !!!"
+  bar
+else
+  c_green "  [ok] 物理机（${HW_MODEL:-未知型号}）"
+fi
+
+# FileVault 开着时，重启后要有人在本机输入密码解锁磁盘，agent 才会启动；只提醒，不拒绝。
+if command -v fdesetup >/dev/null 2>&1 && fdesetup status 2>/dev/null | grep -q "FileVault is On"; then
+  c_yellow "  [!] FileVault 已开启：每次重启后要有人在这台 Mac 上解锁，agent 才会重新上线。"
+fi
+# 睡眠没关会掉线；只提醒，命令见 docs/macos-merchant.md。
+if command -v pmset >/dev/null 2>&1; then
+  SLEEP_MIN="$(pmset -g 2>/dev/null | awk '$1 == "sleep" { print $2; exit }' || true)"
+  if [ -n "$SLEEP_MIN" ] && [ "$SLEEP_MIN" != "0" ]; then
+    c_yellow "  [!] 系统睡眠没有关闭（sleep ${SLEEP_MIN}）。请运行：sudo pmset -a sleep 0 disksleep 0"
+  fi
+fi
+
+# ---- 2. Token 和现有配置 -----------------------------------------------------
+# 重装 / 升级：没给 token 就沿用现有配置里的；agent_id 一律沿用，hub 才认得这是同一台机器。
+yaml_value() {  # yaml_value 键 文件：取顶层「键: 值」的值，去掉两端引号
+  # 末尾 || true：pipefail 下 head 提前关管道不能让整个脚本退出。
+  sed -n "s/^$1:[[:space:]]*//p" "$2" 2>/dev/null | head -n 1 | sed 's/^"\(.*\)"$/\1/; s/^'"'"'\(.*\)'"'"'$/\1/' || true
+}
+OLD_AGENT_ID=""
+if [ -f "$(p "$CONFIG_FILE")" ]; then
+  [ -n "$TOKEN" ] || TOKEN="$(yaml_value supplier_token "$(p "$CONFIG_FILE")")"
+  OLD_AGENT_ID="$(yaml_value agent_id "$(p "$CONFIG_FILE")")"
+fi
+if [ -z "$TOKEN" ]; then
+  die "用法：curl -fsSL https://${HUB_HOST}/install-macos.sh | sudo bash -s <SUPPLIER_TOKEN>
+       （token 在 https://${HUB_HOST}/suppliers/signup 获取）"
+fi
+case "$TOKEN" in
+  *[!A-Za-z0-9_-]*) die "token 格式不对：只能包含字母、数字、- 和 _。请从商家后台原样复制。" ;;
+esac
+case "$OLD_AGENT_ID" in
+  *[!A-Za-z0-9._-]*) die "现有配置里的 agent_id 含有意外字符：${OLD_AGENT_ID}。请联系 suppliers@${HUB_HOST}。" ;;
+esac
+
+# ---- 3. 有租户时不升级 -------------------------------------------------------
+# 升级要重启 agent：租约中途重启，agent 启动时会把租户账号当孤儿删掉，正在用的客户就断了。
+if [ -e "$(p "$CLAIM_FILE")" ]; then
+  if [ "$FORCE" != 1 ]; then
+    die "这台 Mac 上有租约在进行，或上一个租户账号还没清理（${CLAIM_FILE} 存在）。
+       现在升级会中断租户。请等租约结束后再运行；确实要升级请加 --force。"
+  fi
+  c_yellow "  [!] --force：有租约状态文件，仍然升级。agent 重启后会删掉那个租户账号。"
+fi
+
+# ---- 4. 下载并校验 agent -----------------------------------------------------
+AGENT_SHA256="${CLOUDGPU_AGENT_SHA256:-$PINNED_SHA256}"
+AGENT_SHA256="$(printf '%s' "$AGENT_SHA256" | tr 'A-F' 'a-f')"
+case "$AGENT_SHA256" in
+  "") die "cloudgpu-agent ${AGENT_VERSION}（${ARCH_TAG}）还没有发布校验值，拒绝安装。请稍后重试，或联系 suppliers@${HUB_HOST}。" ;;
+esac
+case "$AGENT_SHA256" in
+  *[!0-9a-f]*) die "sha256 校验值格式不对：${AGENT_SHA256}" ;;
+esac
+[ "${#AGENT_SHA256}" -eq 64 ] || die "sha256 校验值格式不对：${AGENT_SHA256}"
+
+AGENT_FILE="cloudgpu-agent-${ARCH_TAG}-${AGENT_VERSION}"
+agent_ok() {  # 文件存在、非空、sha256 对得上
+  [ -s "$1" ] || return 1
+  got="$(shasum -a 256 "$1" 2>/dev/null | awk '{ print $1 }')"
+  [ "$got" = "$AGENT_SHA256" ]
+}
+
+if [ "$DRY_RUN" = 1 ]; then
+  if [ -n "$LOCAL_BINARY" ]; then
+    printf '+ verify sha256 %s == %s\n' "$LOCAL_BINARY" "$AGENT_SHA256"
+  else
+    run curl -fsSL --noproxy '*' --retry 2 -m 300 -o /tmp/cloudgpu-agent.gz "${DL_DIRECT_BASE}/${AGENT_FILE}.gz"
+    run curl -fsSL --retry 3 -m 300 -o /tmp/cloudgpu-agent "${AGENT_URL_BASE}/${AGENT_FILE}"
+    printf '+ verify sha256 == %s（对不上就拒绝安装）\n' "$AGENT_SHA256"
+  fi
+  TMP_BIN="/tmp/cloudgpu-agent"
+else
+  WORK_DIR="$(mktemp -d /tmp/cloudgpu-agent.XXXXXX)"
+  trap 'rm -rf "$WORK_DIR"' EXIT
+  TMP_BIN="${WORK_DIR}/cloudgpu-agent"
+  if [ -n "$LOCAL_BINARY" ]; then
+    [ -f "$LOCAL_BINARY" ] || die "找不到文件：${LOCAL_BINARY}"
+    cp "$LOCAL_BINARY" "$TMP_BIN"
+    agent_ok "$TMP_BIN" || die "${LOCAL_BINARY} 的 sha256 和发布值对不上，拒绝安装。"
+  else
+    c_blue "  下载 cloudgpu-agent ${AGENT_VERSION}（${ARCH_TAG}）"
+    ( curl -fsSL --noproxy '*' --retry 2 -m 300 -o "${TMP_BIN}.gz" "${DL_DIRECT_BASE}/${AGENT_FILE}.gz" \
+        && gunzip -c "${TMP_BIN}.gz" >"$TMP_BIN" ) 2>/dev/null || true
+    rm -f "${TMP_BIN}.gz"
+    if ! agent_ok "$TMP_BIN"; then
+      curl -fsSL --retry 3 -m 300 -o "$TMP_BIN" "${AGENT_URL_BASE}/${AGENT_FILE}" 2>/dev/null || true
+    fi
+    if ! agent_ok "$TMP_BIN"; then
+      die "下载 cloudgpu-agent 失败，或 sha256 校验不通过，已拒绝安装。
+       请检查网络后重新运行同一条命令；一直失败请联系 suppliers@${HUB_HOST}。"
+    fi
+  fi
+  c_green "  [ok] sha256 校验通过"
+fi
+
+# ---- 5. 停掉旧的 agent（重装 / 升级）-----------------------------------------
+loaded() { launchctl print "system/${LABEL}" >/dev/null 2>&1; }
+if [ "$DRY_RUN" = 1 ]; then
+  printf '# 已加载时先卸下旧的 LaunchDaemon：\n'
+  run launchctl bootout "system/${LABEL}"
+elif loaded; then
+  c_blue "  停止正在运行的旧 agent"
+  launchctl bootout "system/${LABEL}" 2>/dev/null || true
+  i=0
+  while loaded && [ $i -lt 20 ]; do sleep 1; i=$((i + 1)); done
+  loaded && die "旧的 agent 停不下来（launchctl bootout system/${LABEL}），请重启 Mac 后再运行。"
+fi
+
+# ---- 6. 安装二进制 -----------------------------------------------------------
+run install -d -m 755 -o root -g wheel "$INSTALL_DIR" "$BIN_DIR"
+run install -m 755 -o root -g wheel "$TMP_BIN" "${BINARY_PATH}.new"
+# curl 下载的文件没有隔离属性；用 --binary 从浏览器下载的文件可能有，去掉它（没有也不报错）。
+if [ "$DRY_RUN" = 1 ]; then
+  run xattr -d com.apple.quarantine "${BINARY_PATH}.new"
+else
+  xattr -d com.apple.quarantine "${BINARY_PATH}.new" 2>/dev/null || true
+fi
+run mv -f "${BINARY_PATH}.new" "$BINARY_PATH"
+c_green "  [ok] agent 已安装到 ${BINARY_PATH}"
+
+# ---- 7. 写配置 ---------------------------------------------------------------
+run install -d -m 700 -o root -g wheel "$CONFIG_DIR"
+VIRT_VALUE="false"
+[ "$ALLOW_VIRTUAL" = 1 ] && VIRT_VALUE="true"
+{
+  printf '# CloudGPU agent 配置（macOS 整机出租），由 install-macos.sh 生成；重新安装会覆盖。\n'
+  printf 'hub_url: %s\n' "$HUB_URL"
+  printf 'supplier_token: "%s"\n' "$TOKEN"
+  printf 'runtime: macos\n'
+  printf '# 个人商家必须整机出租；只有 CloudGPU 内部测试才会是 true。\n'
+  printf 'allow_virtual: %s\n' "$VIRT_VALUE"
+  printf 'heartbeat_seconds: 15\n'
+  if [ -n "$OLD_AGENT_ID" ]; then
+    printf 'agent_id: %s\n' "$OLD_AGENT_ID"
+  fi
+} | write_file "$CONFIG_FILE" 600
+c_green "  [ok] 配置已写入 ${CONFIG_FILE}（权限 600，runtime: macos，allow_virtual: ${VIRT_VALUE}）"
+
+# 日志里有租约信息：先建好并设成只有 root 能读，launchd 会接着往里追加，不改权限。
+if [ "$DRY_RUN" = 1 ] || [ ! -e "$LOG_FILE" ]; then
+  run touch "$LOG_FILE"
+fi
+run chown root:wheel "$LOG_FILE"
+run chmod 600 "$LOG_FILE"
+
+# ---- 8. LaunchDaemon ---------------------------------------------------------
+write_file "$PLIST" 644 <<PLISTEOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>${LABEL}</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>${BINARY_PATH}</string>
+		<string>--config</string>
+		<string>${CONFIG_FILE}</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>ProcessType</key>
+	<string>Standard</string>
+	<key>StandardOutPath</key>
+	<string>${LOG_FILE}</string>
+	<key>StandardErrorPath</key>
+	<string>${LOG_FILE}</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+	</dict>
+</dict>
+</plist>
+PLISTEOF
+run plutil -lint "$PLIST"
+
+LOG_START=0
+if [ "$DRY_RUN" != 1 ] && [ -f "$LOG_FILE" ]; then
+  LOG_START="$(wc -c <"$LOG_FILE" | tr -d ' ')"
+fi
+# 以前被 launchctl disable 过的话 bootstrap 会失败，先 enable。
+run launchctl enable "system/${LABEL}"
+if [ "$DRY_RUN" = 1 ]; then
+  run launchctl bootstrap system "$PLIST"
+else
+  # 刚 bootout 完立刻 bootstrap 偶尔报 5: Input/output error，重试几次。
+  ok=0
+  for i in 1 2 3 4 5; do
+    if launchctl bootstrap system "$PLIST" 2>/dev/null; then ok=1; break; fi
+    if loaded; then ok=1; break; fi
+    sleep 2
+  done
+  [ $ok = 1 ] || die "launchctl bootstrap system ${PLIST} 失败。请把 sudo tail -n 50 ${LOG_FILE} 的输出发给 suppliers@${HUB_HOST}。"
+fi
+c_green "  [ok] LaunchDaemon ${LABEL} 已安装并启动（开机自动运行）"
+
+# ---- 9. 等它连上 hub ---------------------------------------------------------
+CONNECTED=0
+if [ "$DRY_RUN" != 1 ]; then
+  for i in $(seq 1 20); do
+    if tail -c +$((LOG_START + 1)) "$LOG_FILE" 2>/dev/null | grep -q "connected and registered"; then
+      CONNECTED=1; break
+    fi
+    sleep 1
+  done
+fi
+
+bar
+if [ "$DRY_RUN" = 1 ]; then
+  c_yellow "  --dry-run 结束，没有改动这台机器。"
+elif [ $CONNECTED = 1 ]; then
+  c_green "  完成：agent 已连上 CloudGPU。"
+  c_green "  新机器要人工审核后才会接单，审核通过后商家后台的状态会变化。"
+else
+  c_yellow "  agent 已在运行，但还没有连上 CloudGPU。"
+  c_yellow "  请查看日志：sudo tail -n 50 ${LOG_FILE}"
+fi
+bar
+cat <<NEXT
+
+  接下来请你手动完成（详见 docs/macos-merchant.md）：
+    1. 关闭睡眠：sudo pmset -a sleep 0 disksleep 0
+       并在「系统设置 → 通用 → 软件更新 → 自动更新」里关掉自动安装 macOS 更新。
+    2. 远程登录（SSH）和屏幕共享由 agent 在每次出租时自动打开，你不用手动开。
+    3. 如果之后日志里出现 home_still_exists / tenant_still_exists，
+       请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」里添加 ${BINARY_PATH}。
+    4. 不要登录 cg 开头的租户账号，也不要删除 ${STATE_DIR}。
+
+  商家后台：https://${HUB_HOST}/suppliers/dashboard
+  日志：    sudo tail -f ${LOG_FILE}
+  重启：    sudo launchctl kickstart -k system/${LABEL}
+  升级：    重新运行同一条安装命令（不带 token 也行，会沿用现有配置）
+  卸载：    curl -fsSL https://${HUB_HOST}/uninstall-macos.sh | sudo bash
+
+NEXT

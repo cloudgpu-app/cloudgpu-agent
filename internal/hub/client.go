@@ -163,24 +163,36 @@ func (c *Client) heartbeatLoop(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-t.C:
-			var gpus []gpu.Device
-			if c.cfg.Runtime == "mock" {
-				gpus = gpu.MockScan()
-			} else if c.cfg.Runtime != "macos" {
-				gpus, _ = gpu.Scan()
-			}
-			if gpus == nil {
-				gpus = []gpu.Device{}
-			}
-			if err := c.sendJSON(map[string]interface{}{
-				"type":     "heartbeat",
-				"agent_id": c.agentID,
-				"gpus":     gpus,
-			}); err != nil {
+			if err := c.sendJSON(c.heartbeatPayload()); err != nil {
 				return fmt.Errorf("heartbeat send: %w", err)
 			}
 		}
 	}
+}
+
+// heartbeatPayload 组一条心跳。GPU / mock 模式和以前逐字节一致；
+// macos 模式多一个 mac 字段（当前租约、租户、退租失败代码、孤儿、租户进程），hub 据此隔离和查滥用。
+func (c *Client) heartbeatPayload() map[string]interface{} {
+	var gpus []gpu.Device
+	if c.cfg.Runtime == "mock" {
+		gpus = gpu.MockScan()
+	} else if c.cfg.Runtime != "macos" {
+		gpus, _ = gpu.Scan()
+	}
+	if gpus == nil {
+		gpus = []gpu.Device{}
+	}
+	payload := map[string]interface{}{
+		"type":     "heartbeat",
+		"agent_id": c.agentID,
+		"gpus":     gpus,
+	}
+	if c.cfg.Runtime == "macos" {
+		if r, ok := c.handler.(agentrt.MacStatusReporter); ok {
+			payload["mac"] = r.MacStatus()
+		}
+	}
+	return payload
 }
 
 func (c *Client) readLoop(ctx context.Context) error {
@@ -287,13 +299,18 @@ func (c *Client) dispatch(raw []byte) {
 		// 不回传的话每一次释放都会干等到 30 秒超时，而 hub 那边照样
 		// 报「销毁成功」—— 供给方的卡槽还占着，我们以为它空了。
 		// reserve_ack / run_ack 一直是回传的，只有这一条漏了。
-		_ = c.sendJSON(map[string]interface{}{
+		ack := map[string]interface{}{
 			"type":     "release_ack",
 			"req_id":   reqID,
 			"claim_id": claimID,
 			"agent_id": c.agentID,
 			"ok":       err == nil,
-		})
+		}
+		if err != nil {
+			// 只回固定代码：错误原文里有账号名和命令输出，不出本机。
+			ack["reason"] = agentrt.ReleaseCode(err)
+		}
+		_ = c.sendJSON(ack)
 
 	case "prefetch":
 		sha, _ := generic["frpc_sha256"].(string)
@@ -375,4 +392,4 @@ func toStringMap(v interface{}) map[string]string {
 
 // AgentVersion is injected at build time via -ldflags -X. The default
 // placeholder value is used in development builds.
-var AgentVersion = "0.2.1"
+var AgentVersion = "0.3.0"

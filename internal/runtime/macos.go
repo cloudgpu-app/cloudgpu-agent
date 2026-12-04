@@ -1,8 +1,11 @@
 package runtime
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"net"
 	"os"
@@ -27,13 +30,28 @@ import (
 //
 // 安全底线：只删自己建的、记在状态文件里的、名字符合 cg 前缀规则的账号。
 // 任何别的名字（包括商家自己的账号、NoMac 的 agent 账号）一律拒绝，后端出 bug 也删不到它们。
+//
+// 上一个进程留下的租户没删掉（CleanupOrphans 失败）时，把那条租约装回 m.claim 并标记 orphan：
+// 在它被删掉之前，Reserve 一律拒绝新租约，心跳里也一直报着它，hub 会据此隔离这台机器、重发 release。
 type macHandler struct {
 	mu        sync.Mutex
 	allowVirt bool
 	stateDir  string
 	claim     *macClaim
-	exec      func(name string, args ...string) (string, error)
-	listening func(addr string) bool
+	// orphan 为 true：上一个进程留下的租户可能还在（删除失败，或状态文件读不出来）。
+	orphan bool
+	// releaseErr 是最近一次退租 / 清孤儿失败的固定代码（见 ReleaseCode），成功后清空。
+	releaseErr string
+	exec       func(name string, args ...string) (string, error)
+	listening  func(addr string) bool
+	// ps 返回 `ps -Ao pcpu=,user=,comm=` 的标准输出，测试里替换。
+	ps func() (string, error)
+
+	// 心跳不能等 mu：开租、退租会占着锁几十秒，心跳卡住 hub 就会判掉线。
+	// 拿不到锁时回最近一次的快照。
+	statusMu   sync.Mutex
+	statusGen  uint64 // 每次 cacheStatusLocked 加一
+	lastStatus MacStatus
 }
 
 type macClaim struct {
@@ -66,6 +84,13 @@ func newMacHandler(allowVirtual bool, stateDir string) *macHandler {
 			_ = c.Close()
 			return true
 		},
+		ps: func() (string, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			// 只要标准输出：stderr 混进来会被当成进程行解析。
+			out, err := exec.CommandContext(ctx, "/bin/ps", "-Ao", "pcpu=,user=,comm=").Output()
+			return string(out), err
+		},
 	}
 }
 
@@ -74,6 +99,14 @@ func (m *macHandler) statePath() string { return filepath.Join(m.stateDir, "mac-
 func (m *macHandler) Reserve(_ int) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	defer m.cacheStatusLocked()
+	// 机器空着（或挂着孤儿）时先确认没有上一个进程留下的租户：有就再删一次，删不掉就拒绝。
+	// 这样即使启动时 CleanupOrphans 失败，或者根本没被调用，也不会把机器租给第二个人。
+	if m.claim == nil || m.orphan {
+		if err := m.cleanupOrphansLocked(); err != nil {
+			return "", fmt.Errorf("previous tenant not removed yet (%s); not accepting new leases", m.releaseErr)
+		}
+	}
 	if m.claim != nil {
 		return "", fmt.Errorf("machine already rented (claim %s)", m.claim.ClaimID)
 	}
@@ -91,6 +124,7 @@ func (m *macHandler) Reserve(_ int) (string, error) {
 func (m *macHandler) Run(spec RunSpec) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	defer m.cacheStatusLocked()
 	if m.claim == nil || m.claim.ClaimID != spec.ClaimID {
 		return "", fmt.Errorf("unknown claim %s", spec.ClaimID)
 	}
@@ -198,6 +232,7 @@ func (m *macHandler) ensureServices() error {
 func (m *macHandler) Release(claimID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	defer m.cacheStatusLocked()
 	if m.claim == nil || m.claim.ClaimID != claimID {
 		return nil
 	}
@@ -230,9 +265,13 @@ func (m *macHandler) releaseLocked() error {
 	}
 	if err != nil {
 		log.Printf("[runtime/macos] release claim=%s FAILED: %v", c.ClaimID, err)
-		return err // 状态文件留着，下次启动 CleanupOrphans 再试
+		// claim 和状态文件都留着：Reserve 继续拒绝，hub 重发 release 或下次启动 CleanupOrphans 再试。
+		m.releaseErr = ReleaseCode(err)
+		return err
 	}
 	m.claim = nil
+	m.orphan = false
+	m.releaseErr = ""
 	_ = os.Remove(m.statePath())
 	log.Printf("[runtime/macos] released claim=%s", c.ClaimID)
 	return nil
@@ -241,7 +280,7 @@ func (m *macHandler) releaseLocked() error {
 // deleteTenant 删租户：先杀进程，再删账号（连家目录），再清它在公共目录留下的文件，最后核实。
 func (m *macHandler) deleteTenant(user string) error {
 	if !tenantName.MatchString(user) {
-		return fmt.Errorf("refusing to delete %q", user)
+		return &codedError{CodeTenantNameRefused, fmt.Sprintf("refusing to delete %q", user)}
 	}
 	// 先记下 uid：账号删掉以后按名字就找不到它留下的文件了（真机测试踩过）。
 	uid, _ := m.exec("/usr/bin/id", "-u", user)
@@ -257,41 +296,72 @@ func (m *macHandler) deleteTenant(user string) error {
 		}
 	}
 	if _, err := m.exec("/usr/bin/id", user); err == nil {
-		return fmt.Errorf("account %s still exists after delete", user)
+		return &codedError{CodeTenantStillExists, fmt.Sprintf("account %s still exists after delete", user)}
 	}
 	if _, err := os.Stat(filepath.Join("/Users", user)); err == nil {
-		return fmt.Errorf("home of %s still exists after delete", user)
+		return &codedError{CodeHomeStillExists, fmt.Sprintf("home of %s still exists after delete", user)}
 	}
 	return nil
 }
 
+// saveState 先写临时文件再改名：写到一半断电也不会留下读不出来的状态文件
+// （读不出来就只能一直拒绝新租约，等人来处理）。
 func (m *macHandler) saveState() error {
 	if err := os.MkdirAll(m.stateDir, 0o700); err != nil {
 		return err
 	}
 	b, _ := json.Marshal(m.claim)
-	return os.WriteFile(m.statePath(), b, 0o600)
+	tmp := m.statePath() + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, m.statePath())
 }
 
 // CleanupOrphans：agent 重启前若有没收尾的租约（hub 已按掉线关单），把那个租户删掉。
-// 只认状态文件里记着、我们自己建的账号。
+// 只认状态文件里记着、我们自己建的账号。删不掉时把那条租约装回 m.claim，Reserve 会一直拒绝，
+// 直到之后某次清理成功（hub 重发 release，或下一次 Reserve 时重试）。
 func (m *macHandler) CleanupOrphans() {
-	b, err := os.ReadFile(m.statePath())
-	if err != nil {
-		return
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	defer m.cacheStatusLocked()
+	if err := m.cleanupOrphansLocked(); err != nil {
+		log.Printf("[runtime/macos] orphan cleanup failed, refusing new leases until it succeeds: %v", err)
 	}
-	var c macClaim
-	if json.Unmarshal(b, &c) != nil {
-		return
+}
+
+// cleanupOrphansLocked 清上一个进程留下的租户。调用方持有 m.mu，且 m.claim 为空或是孤儿。
+// 已经装回内存的孤儿直接按内存里的记录重试，不依赖状态文件还在。
+func (m *macHandler) cleanupOrphansLocked() error {
+	c := m.claim
+	if c == nil {
+		b, err := os.ReadFile(m.statePath())
+		if errors.Is(err, fs.ErrNotExist) {
+			m.orphan, m.releaseErr = false, ""
+			return nil
+		}
+		var loaded macClaim
+		if err == nil {
+			err = json.Unmarshal(b, &loaded)
+		}
+		if err != nil {
+			// 状态文件在、却读不出来：不知道租户是谁，只能当作可能还在，拒绝新租约。
+			m.orphan, m.releaseErr = true, CodeStateUnreadable
+			return &codedError{CodeStateUnreadable, fmt.Sprintf("read %s: %v", m.statePath(), err)}
+		}
+		c = &loaded
 	}
 	if c.Created && c.User != "" {
 		if err := m.deleteTenant(c.User); err != nil {
-			log.Printf("[runtime/macos] orphan cleanup of %s failed: %v", c.User, err)
-			return
+			m.claim = &macClaim{ClaimID: c.ClaimID, User: c.User, Created: true}
+			m.orphan, m.releaseErr = true, ReleaseCode(err)
+			return err
 		}
 		log.Printf("[runtime/macos] removed orphan tenant %s from claim %s", c.User, c.ClaimID)
 	}
+	m.claim, m.orphan, m.releaseErr = nil, false, ""
 	_ = os.Remove(m.statePath())
+	return nil
 }
 
 func (m *macHandler) Prefetch(_ []string, frpcURLs []string, frpcSHA256 string) {

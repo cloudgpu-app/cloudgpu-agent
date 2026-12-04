@@ -38,6 +38,14 @@ func (a *agentHandler) SSHURL(claimID string) string {
 	return ""
 }
 
+// MacStatus 透传给心跳：只有 macos 运行时有整机状态。
+func (a *agentHandler) MacStatus() runtime.MacStatus {
+	if r, ok := a.rt.(runtime.MacStatusReporter); ok {
+		return r.MacStatus()
+	}
+	return runtime.MacStatus{Procs: []runtime.MacProc{}}
+}
+
 func (a *agentHandler) OnRelease(claimID string) error {
 	return a.rt.Release(claimID)
 }

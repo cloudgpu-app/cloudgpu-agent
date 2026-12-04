@@ -11,6 +11,7 @@ import (
 
 	"github.com/cloudgpu-app/cloudgpu-agent/internal/config"
 	agentrt "github.com/cloudgpu-app/cloudgpu-agent/internal/runtime"
+	"github.com/cloudgpu-app/cloudgpu-agent/internal/toolkit"
 	"github.com/gorilla/websocket"
 )
 
@@ -69,11 +70,12 @@ func TestMacHeartbeatShape(t *testing.T) {
 	claim, tenant, code := "mac-claim-1", "cgabc123", agentrt.CodeTenantStillExists
 	h := &fakeHandler{mac: agentrt.MacStatus{
 		ClaimID: &claim, Tenant: &tenant, ReleaseError: &code, OrphanPending: true,
-		Procs: []agentrt.MacProc{{PCPU: 97.5, Comm: "Downloads/xmrig"}},
+		Procs:   []agentrt.MacProc{{PCPU: 97.5, Comm: "Downloads/xmrig"}},
+		Toolkit: []toolkit.Item{{Name: "claude-code", Version: "2.1.337"}, {Name: "comfyui", Version: ""}},
 	}}
 	c := &Client{cfg: &config.Config{Runtime: "macos"}, handler: h, agentID: "agent-m"}
 	got := marshal(t, c.heartbeatPayload())
-	want := `{"agent_id":"agent-m","gpus":[],"mac":{"claim_id":"mac-claim-1","tenant":"cgabc123","release_error":"tenant_still_exists","orphan_pending":true,"procs":[{"pcpu":97.5,"comm":"Downloads/xmrig"}]},"type":"heartbeat"}`
+	want := `{"agent_id":"agent-m","gpus":[],"mac":{"claim_id":"mac-claim-1","tenant":"cgabc123","release_error":"tenant_still_exists","orphan_pending":true,"procs":[{"pcpu":97.5,"comm":"Downloads/xmrig"}],"toolkit":[{"name":"claude-code","version":"2.1.337"},{"name":"comfyui","version":""}]},"type":"heartbeat"}`
 	if got != want {
 		t.Fatalf("mac heartbeat\ngot  %s\nwant %s", got, want)
 	}

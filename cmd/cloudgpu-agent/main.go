@@ -13,6 +13,7 @@ import (
 	"github.com/cloudgpu-app/cloudgpu-agent/internal/config"
 	"github.com/cloudgpu-app/cloudgpu-agent/internal/hub"
 	"github.com/cloudgpu-app/cloudgpu-agent/internal/runtime"
+	"github.com/cloudgpu-app/cloudgpu-agent/internal/toolkit"
 )
 
 // agentHandler is the glue between the hub client and the runtime handler.
@@ -43,7 +44,7 @@ func (a *agentHandler) MacStatus() runtime.MacStatus {
 	if r, ok := a.rt.(runtime.MacStatusReporter); ok {
 		return r.MacStatus()
 	}
-	return runtime.MacStatus{Procs: []runtime.MacProc{}}
+	return runtime.MacStatus{Procs: []runtime.MacProc{}, Toolkit: []toolkit.Item{}}
 }
 
 func (a *agentHandler) OnRelease(claimID string) error {
@@ -87,6 +88,10 @@ func main() {
 
 	rt := runtime.NewHandlerWith(cfg.Runtime, cfg.CacheDir, cfg.AllowVirtual)
 	rt.CleanupOrphans()
+	// macos 模式：启动时在后台检测一次预装 AI 工具包，之后心跳每小时触发一次重新检测；都不阻塞心跳。
+	if r, ok := rt.(runtime.ToolkitRefresher); ok {
+		r.RefreshToolkit()
+	}
 	handler := &agentHandler{rt: rt}
 	client := hub.New(cfg, handler)
 

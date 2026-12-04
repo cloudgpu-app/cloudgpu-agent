@@ -419,6 +419,9 @@ cat <<NEXT
     3. 如果之后日志里出现 home_still_exists / tenant_still_exists，
        请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」里添加 ${BINARY_PATH}。
     4. 不要登录 cg 开头的租户账号，也不要删除 ${STATE_DIR}。
+    5. 安装预装 AI 工具包（必需）：用你自己的管理员账号、不加 sudo 运行
+         curl -fsSL https://${HUB_HOST}/macos-ai-toolkit.sh -o macos-ai-toolkit.sh
+         bash macos-ai-toolkit.sh
 
   商家后台：https://${HUB_HOST}/suppliers/dashboard
   日志：    sudo tail -f ${LOG_FILE}

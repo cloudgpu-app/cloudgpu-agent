@@ -35,6 +35,13 @@ type result struct {
 
 func runScript(t *testing.T, script string, m machine, env map[string]string, args ...string) result {
 	t.Helper()
+	return runScriptWith(t, script, m, forbidden, nil, env, append([]string{"--dry-run"}, args...)...)
+}
+
+// runScriptWith 是 runScript 的通用版：deny 里的命令一被调用就留下记号，extra 是额外的假命令（名字 → sh 脚本体），
+// args 原样传给脚本（不自动加 --dry-run）。
+func runScriptWith(t *testing.T, script string, m machine, deny []string, extra map[string]string, env map[string]string, args ...string) result {
+	t.Helper()
 	bash, err := exec.LookPath("bash")
 	if err != nil {
 		t.Skip("bash not available")
@@ -55,11 +62,14 @@ hw.optional.arm64) echo `+m.arm64+`;;
 *) exit 1;;
 esac`)
 	stub("sw_vers", `echo `+m.osVersion)
-	for _, name := range forbidden {
+	for _, name := range deny {
 		stub(name, `echo "`+name+` $*" >> '`+marker+`'; exit 1`)
 	}
+	for name, body := range extra {
+		stub(name, body)
+	}
 
-	cmd := exec.Command(bash, append([]string{script, "--dry-run"}, args...)...)
+	cmd := exec.Command(bash, append([]string{script}, args...)...)
 	cmd.Env = []string{"PATH=" + stubs + string(os.PathListSeparator) + os.Getenv("PATH"), "LANG=C.UTF-8"}
 	for k, v := range env {
 		cmd.Env = append(cmd.Env, k+"="+v)

@@ -7,6 +7,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
+
+	"github.com/cloudgpu-app/cloudgpu-agent/internal/toolkit"
 )
 
 // 退租 / 清孤儿失败的固定代码。只往 hub 报这些代码，绝不报命令原始输出（可能带账号、路径甚至密码）。
@@ -45,6 +48,9 @@ type MacStatus struct {
 	ReleaseError  *string   `json:"release_error"`  // 最近一次退租失败的固定代码，没有为 null
 	OrphanPending bool      `json:"orphan_pending"` // 上一个进程留下的租户还没删掉
 	Procs         []MacProc `json:"procs"`          // 租户自己的进程（最多 maxProcs 条），没有为 []
+	// Toolkit 是预装 AI 工具包里就绪的工具（固定工具名 + 版本），没有为 []。
+	// 后台每小时检测一次，心跳只读缓存（见 toolkitSnapshot）。
+	Toolkit []toolkit.Item `json:"toolkit"`
 }
 
 // MacProc 是一条租户进程：CPU 占用和裁剪过的命令名，给 hub 查挖矿之类的滥用。
@@ -57,6 +63,14 @@ type MacProc struct {
 type MacStatusReporter interface {
 	MacStatus() MacStatus
 }
+
+// ToolkitRefresher 由 macos 运行时实现：agent 启动时调一次，在后台检测预装工具包，不阻塞。
+type ToolkitRefresher interface {
+	RefreshToolkit()
+}
+
+// toolkitInterval：工具包多久重新检测一次。装 / 升级工具是商家偶尔做的事，一小时足够。
+const toolkitInterval = time.Hour
 
 const (
 	maxProcs   = 50
@@ -73,6 +87,7 @@ func (m *macHandler) MacStatus() MacStatus {
 		if st.Procs == nil {
 			st.Procs = []MacProc{}
 		}
+		st.Toolkit = m.toolkitSnapshot()
 		return st
 	}
 	st := m.statusLocked()
@@ -93,7 +108,50 @@ func (m *macHandler) MacStatus() MacStatus {
 		m.lastStatus = st
 	}
 	m.statusMu.Unlock()
+	st.Toolkit = m.toolkitSnapshot()
 	return st
+}
+
+// RefreshToolkit 在后台重新检测一次预装工具包；已经在检测就不重复起。不阻塞。
+func (m *macHandler) RefreshToolkit() {
+	m.tkMu.Lock()
+	if m.tkBusy || m.toolkitScan == nil {
+		m.tkMu.Unlock()
+		return
+	}
+	m.tkBusy = true
+	m.tkMu.Unlock()
+	go func() {
+		items := []toolkit.Item{}
+		defer func() {
+			if r := recover(); r != nil {
+				// 检测出错不能拖垮 agent：保留上一次的结果，一小时后再试。
+				log.Printf("[runtime/macos] toolkit scan panicked: %v", r)
+				m.tkMu.Lock()
+				m.tkAt, m.tkBusy = m.now(), false
+				m.tkMu.Unlock()
+			}
+		}()
+		if got := m.toolkitScan(); got != nil {
+			items = got
+		}
+		m.tkMu.Lock()
+		m.tkItems, m.tkAt, m.tkBusy = items, m.now(), false
+		m.tkMu.Unlock()
+		log.Printf("[runtime/macos] toolkit: %d tools ready", len(items))
+	}()
+}
+
+// toolkitSnapshot 给心跳：回最近一次检测的结果（拷贝），过期了就在后台起一次新检测，自己不等。
+func (m *macHandler) toolkitSnapshot() []toolkit.Item {
+	m.tkMu.Lock()
+	stale := m.tkAt.IsZero() || m.now().Sub(m.tkAt) >= toolkitInterval
+	items := append([]toolkit.Item{}, m.tkItems...)
+	m.tkMu.Unlock()
+	if stale {
+		m.RefreshToolkit()
+	}
+	return items
 }
 
 // cacheStatusLocked 在每次改状态之后刷新快照（不含进程列表），心跳拿不到锁时用。调用方持有 m.mu。
@@ -106,7 +164,7 @@ func (m *macHandler) cacheStatusLocked() {
 }
 
 func (m *macHandler) statusLocked() MacStatus {
-	st := MacStatus{OrphanPending: m.orphan, Procs: []MacProc{}}
+	st := MacStatus{OrphanPending: m.orphan, Procs: []MacProc{}, Toolkit: []toolkit.Item{}}
 	if c := m.claim; c != nil {
 		id := c.ClaimID
 		st.ClaimID = &id

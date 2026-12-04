@@ -171,7 +171,7 @@ func (c *Client) heartbeatLoop(ctx context.Context) error {
 }
 
 // heartbeatPayload 组一条心跳。GPU / mock 模式和以前逐字节一致；
-// macos 模式多一个 mac 字段（当前租约、租户、退租失败代码、孤儿、租户进程），hub 据此隔离和查滥用。
+// macos 模式多一个 mac 字段（当前租约、租户、退租失败代码、孤儿、租户进程、预装工具包），hub 据此隔离、查滥用、上架展示。
 func (c *Client) heartbeatPayload() map[string]interface{} {
 	var gpus []gpu.Device
 	if c.cfg.Runtime == "mock" {

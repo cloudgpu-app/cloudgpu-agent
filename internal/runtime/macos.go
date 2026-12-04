@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/cloudgpu-app/cloudgpu-agent/internal/macinfo"
+	"github.com/cloudgpu-app/cloudgpu-agent/internal/toolkit"
 )
 
 // macHandler 整机出租一台 Mac：一次只有一个租约。
@@ -52,6 +53,15 @@ type macHandler struct {
 	statusMu   sync.Mutex
 	statusGen  uint64 // 每次 cacheStatusLocked 加一
 	lastStatus MacStatus
+
+	// 预装 AI 工具包：启动时和之后每小时在后台检测一次（toolkitScan，测试里替换），心跳只读缓存。
+	// 单独一把锁，和开租 / 退租的 mu 互不等待。
+	toolkitScan func() []toolkit.Item
+	now         func() time.Time
+	tkMu        sync.Mutex
+	tkItems     []toolkit.Item
+	tkAt        time.Time // 最近一次检测完成的时间；零值 = 还没检测过
+	tkBusy      bool      // 正在检测
 }
 
 type macClaim struct {
@@ -91,6 +101,8 @@ func newMacHandler(allowVirtual bool, stateDir string) *macHandler {
 			out, err := exec.CommandContext(ctx, "/bin/ps", "-Ao", "pcpu=,user=,comm=").Output()
 			return string(out), err
 		},
+		toolkitScan: toolkit.New().Scan,
+		now:         time.Now,
 	}
 }
 

@@ -67,7 +67,69 @@ sudo launchctl kickstart -k system/app.cloudgpu.agent    # 重启 agent
 sudo launchctl print system/app.cloudgpu.agent           # 看运行状态
 ```
 
-## 3. 升级
+## 3. 预装 AI 工具包（必需）
+
+租 Mac 的客户来这里是为了直接用 AI 工具，不是在本机跑模型。所以每台出租的 Mac 都要先装好一套固定的工具，像网吧一样开机即用：
+
+| 工具 | 安装方式 |
+| --- | --- |
+| Claude Code（`claude` 命令） | npm 全局包 `@anthropic-ai/claude-code` |
+| Codex CLI（`codex` 命令） | npm 全局包 `@openai/codex` |
+| Gemini CLI（`gemini` 命令） | npm 全局包 `@google/gemini-cli` |
+| Claude 桌面版 | Homebrew cask `claude` |
+| ChatGPT 桌面版 | Homebrew cask `chatgpt` |
+| Google Antigravity | Homebrew cask `antigravity` |
+| Visual Studio Code（含 `code` 命令） | Homebrew cask `visual-studio-code` |
+| Google Chrome | Homebrew cask `google-chrome` |
+| ComfyUI 桌面版 | ComfyUI 官方 DMG（签名和公证校验通过才安装） |
+| git、git-lfs、Node.js、Python 3.12、uv、ffmpeg、GitHub CLI（`gh`）、jq | Homebrew formula |
+
+### 怎么装
+
+1. 先装 Xcode 命令行工具（装过可以跳过）：
+
+   ```sh
+   xcode-select --install
+   ```
+
+2. 用**你自己的管理员账号**（不是 root，也不要加 sudo；Homebrew 不允许 root 安装）在「终端」里运行：
+
+   ```sh
+   curl -fsSL https://cloudgpu.app/macos-ai-toolkit.sh -o macos-ai-toolkit.sh
+   bash macos-ai-toolkit.sh
+   ```
+
+   请先下载再运行，不要用 `curl ... | bash`：安装过程中有程序会读标准输入。脚本中途会问一次管理员密码，只用于写系统目录（`/etc/paths.d`、`/Library/Application Support/CloudGPU`）和修正权限。
+
+脚本可以重复运行：已经装好的只做更新。**有租约在进行时脚本会拒绝运行**（更新会替换租户正在用的程序），请在没有租约时运行。这些 App 平时会自己检查更新，但租户账号没有权限替换 `/Applications` 里的 App，所以请定期（例如每周一次、没有租约时）重新运行一次脚本来更新。
+
+如果某个 App 你以前已经自己装过（不是用 Homebrew 装的），脚本会保留它、不覆盖；更新它由你自己负责。
+
+### 怎么检查
+
+```sh
+bash macos-ai-toolkit.sh --check
+```
+
+只检查、不安装，不需要管理员密码。每一项输出 `[ok]`（就绪，带版本）、`[缺]`（没装）或 `[权限]`（装了，但其他账号用不了或能改写它），全部就绪才返回 0。
+
+脚本最后会写一份清单 `/Library/Application Support/CloudGPU/toolkit.json`（工具名、版本、检测时间）。agent 启动时和之后每小时读一次清单，并逐项核实程序真的在、租户账号真的能用，把就绪的工具名和版本随心跳报给 CloudGPU，展示在货架上。清单之外的东西、你的账号和文件，agent 一概不报。
+
+### 为什么新建的租户账号也能用
+
+- **装在系统位置，不装在任何人的家目录里。** 命令行工具和 npm 全局包都在 `/opt/homebrew`，桌面 App 在 `/Applications`，所有账号共用一份。
+- **PATH。** 脚本写 `/etc/paths.d/cloudgpu-homebrew`，macOS 在每个账号登录时都会读它，所以之后新建的 `cg` 租户账号打开终端就能直接用 `claude`、`codex`、`gemini`、`node`、`uv` 等命令。注意 `/usr/bin` 排在前面：`git` 和 `python3` 用的是系统自带的版本，Homebrew 的 Python 请用 `python3.12` 或 `uv`。
+- **权限。** 脚本保证这些程序对其他账号「可读、可执行、不可写」，并用系统的 `nobody` 账号实测一遍。租户只能用，不能改写它们，下一个租户拿到的仍是原样的工具。
+
+### 租户的登录态退租即删
+
+租户在 Claude、Codex、Gemini、ChatGPT、Antigravity、Chrome 等工具里登录的账号（Claude / OpenAI / Google 账号），以及这些工具的设置、缓存、钥匙串里的凭据，都保存在**租户自己的家目录**里（例如 `~/.claude`、`~/.codex`、`~/.gemini`、`~/Library`）。退租时 agent 删除租户账号和它的家目录，这些登录态随之删除，不会留给下一个租户，也不会出现在你的账号里。
+
+请不要用你自己的账号替租户登录这些工具，也不要把任何账号的登录态放到 `/Users/Shared` 之类的公共位置。
+
+ComfyUI 桌面版第一次打开时会引导租户初始化（选择工作目录、准备 Python 环境和模型目录），默认放在租户自己的家目录里，退租时一起删除；租户若选在 `/private/tmp`、`/Users/Shared`，退租时 agent 也会按账号清掉。
+
+## 4. 升级
 
 重新运行同一条安装命令即可，原地升级。不带 token 也行，会沿用现有配置里的 token 和机器 id：
 
@@ -77,7 +139,7 @@ curl -fsSL https://cloudgpu.app/install-macos.sh | sudo bash
 
 **有租约正在进行时，安装脚本会拒绝升级**：升级要重启 agent，重启会中断租户。请等租约结束后再升级。
 
-## 4. 卸载
+## 5. 卸载
 
 ```sh
 curl -fsSL https://cloudgpu.app/uninstall-macos.sh | sudo bash
@@ -90,7 +152,7 @@ curl -fsSL https://cloudgpu.app/uninstall-macos.sh | sudo bash
 - 卸载不会关闭远程登录和屏幕共享（你原来可能就开着）。不需要的话，在「系统设置 → 通用 → 共享」里关掉。
 - 日志 `/var/log/cloudgpu-agent.log` 会保留，不需要可以手动删除。
 
-## 5. agent 会对这台 Mac 做什么
+## 6. agent 会对这台 Mac 做什么
 
 每一次出租：
 
@@ -103,7 +165,7 @@ agent 只会删除自己建的、记录在 `/var/db/cloudgpu-agent/mac-claim.jso
 
 如果删除失败（比如 agent 中途被关掉、机器掉线），这台 Mac 会停止接新单，agent 下次启动或收到 CloudGPU 的指令时会再删一次，直到删干净为止。
 
-## 6. 你需要手动做的事和系统权限
+## 7. 你需要手动做的事和系统权限
 
 下面这些我们**还没有在每个 macOS 版本的真机上全部核实**，如实写在这里：
 
@@ -116,7 +178,7 @@ agent 只会删除自己建的、记录在 `/var/db/cloudgpu-agent/mac-claim.jso
 - **屏幕共享的访问对象。** 「系统设置 → 通用 → 共享 → 屏幕共享」里如果设置成「仅这些用户」，租户可能连不上。若审核或验收时发现租户无法使用屏幕共享，请改成「所有用户」。
 - **系统弹窗。** 安装和出租过程中，我们预期 macOS 不会弹出需要你点击的授权窗口（agent 是后台服务，只连本机的 SSH 和屏幕共享端口）。如果你看到了与 `cloudgpu-agent` 有关的弹窗，请截图发给 suppliers@cloudgpu.app。
 
-## 7. 不要做的事
+## 8. 不要做的事
 
 - **不要登录租户账号**（任何 `cg` 开头的账号），也不要修改、删除它。账号由 agent 管理，租约结束后自动删除。
 - **不要删除 `/var/db/cloudgpu-agent`**，也不要手动删除 agent 建的账号。

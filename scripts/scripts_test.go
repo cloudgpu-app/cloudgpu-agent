@@ -25,7 +25,7 @@ type machine struct {
 var appleSilicon = machine{kernel: "Darwin", arch: "arm64", model: "Mac16,10", hv: "0", osVersion: "14.5", arm64: "1"}
 
 // 这些命令在 --dry-run 下只能被打印、不能被执行；假的版本一被调用就留下记号。
-var forbidden = []string{"launchctl", "sysadminctl", "curl", "plutil", "install", "xattr", "chown", "chmod", "mv", "touch", "rm", "shasum", "id"}
+var forbidden = []string{"launchctl", "sysadminctl", "curl", "plutil", "install", "xattr", "chown", "chmod", "mv", "touch", "rm", "shasum", "id", "sudo"}
 
 type result struct {
 	out    string

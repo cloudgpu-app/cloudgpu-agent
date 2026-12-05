@@ -122,6 +122,8 @@ func main() {
 	}
 	handler := &agentHandler{rt: rt}
 	client := hub.New(cfg, handler)
+	// 收到设备凭据时原子写回同一个配置文件
+	client.ConfigPath = *cfgPath
 
 	ctx, cancel := context.WithCancel(context.Background())
 	sigc := make(chan os.Signal, 1)

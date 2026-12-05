@@ -13,11 +13,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gorilla/websocket"
 	"github.com/cloudgpu-app/cloudgpu-agent/internal/config"
 	"github.com/cloudgpu-app/cloudgpu-agent/internal/gpu"
 	"github.com/cloudgpu-app/cloudgpu-agent/internal/macinfo"
 	agentrt "github.com/cloudgpu-app/cloudgpu-agent/internal/runtime"
+	"github.com/gorilla/websocket"
 )
 
 // Handler is what the main loop passes in to receive commands from the hub.
@@ -41,6 +41,63 @@ type Client struct {
 	conn      *websocket.Conn
 	writeMu   sync.Mutex
 	reconnect chan struct{}
+
+	// ConfigPath 是配置文件路径：收到设备凭据时原子写回这里。为空则不保存、不回 credential_ack
+	// （hub 下次在令牌 / 注册码连接上会重新下发）。
+	ConfigPath string
+
+	// authMu 保护 cfg 里的三种凭据（拨号读、收到 credential 时写，两边在不同 goroutine）。
+	authMu sync.Mutex
+}
+
+// CapCredential：register 里声明这一项，hub 才会下发设备凭据（契约 docs/supplier-fleet-api.md，后端仓库）。
+const CapCredential = "agent-credential"
+
+// ErrCredentialRejected：用设备凭据握手被 hub 拒绝（HTTP 401）—— 设备被商家移除，或凭据失效。
+var ErrCredentialRejected = errors.New("device credential rejected (HTTP 401)")
+
+// CredentialRejectedLog 是 401 时打的那一行（契约原文）。
+const CredentialRejectedLog = "设备已被移除或凭据失效，请用安装命令重新登记"
+
+// 重连退避。测试里可以改小。
+var (
+	initialBackoff = 5 * time.Second
+	maxBackoff     = 60 * time.Second
+	// 凭据被拒 / 登记被拒这类重试也不会好的情况：10 分钟一次，不狂连。
+	longBackoff = 10 * time.Minute
+)
+
+// longBackoffReasons：hub 用 close 1008 关连接时带的原因里，重连多少次都不会好的那些（要商家处理）。
+// invalid-token / supplier-* / retry-later 不在这里：老路径库抖动时也可能回它们，维持原来的指数退避。
+var longBackoffReasons = map[string]string{
+	"device-removed":     CredentialRejectedLog,
+	"invalid-credential": CredentialRejectedLog,
+	"agent-mismatch":     CredentialRejectedLog,
+	"upgrade-agent":      "注册码需要新版 agent，请用安装命令重新安装",
+	"enroll-expired":     "注册码已过期，请在商家后台换一个注册码重新安装",
+	"enroll-revoked":     "注册码已撤销，请在商家后台换一个注册码重新安装",
+	"enroll-exhausted":   "注册码的台数已用完，请在商家后台换一个注册码重新安装",
+	"enroll-kind":        "注册码的设备类型（Mac / GPU）和这台机器不符，请换一个注册码",
+	"agent-conflict":     "这台设备登记在别的供应商名下，请原商家先在后台移除它",
+}
+
+// nextBackoff：这次断开之后等多久、下一次的基准退避是多少。纯函数，方便测试。
+// 凭据被拒（401）和上面那些 close 原因：固定 10 分钟，并打一行说明（不打凭据）；其它：原来的指数退避。
+func nextBackoff(err error, cur time.Duration) (wait time.Duration, next time.Duration, msg string) {
+	if errors.Is(err, ErrCredentialRejected) {
+		return longBackoff, cur, CredentialRejectedLog
+	}
+	var ce *websocket.CloseError
+	if errors.As(err, &ce) && ce.Code == websocket.ClosePolicyViolation {
+		if m, ok := longBackoffReasons[ce.Text]; ok {
+			return longBackoff, cur, m
+		}
+	}
+	next = cur
+	if next < maxBackoff {
+		next *= 2
+	}
+	return cur, next, ""
 }
 
 // New constructs a Client. agentID is read from cfg; if empty a new one
@@ -58,7 +115,7 @@ func New(cfg *config.Config, h Handler) *Client {
 // Run blocks until ctx is cancelled. Handles reconnect with exponential
 // backoff on disconnects.
 func (c *Client) Run(ctx context.Context) error {
-	backoff := 5 * time.Second
+	backoff := initialBackoff
 	for {
 		select {
 		case <-ctx.Done():
@@ -66,37 +123,74 @@ func (c *Client) Run(ctx context.Context) error {
 		default:
 		}
 		if err := c.connectAndServe(ctx); err != nil {
-			log.Printf("[hub] disconnected: %v — reconnecting in %s", err, backoff)
+			wait, next, msg := nextBackoff(err, backoff)
+			if msg != "" {
+				log.Printf("[hub] %s（%v）— %s 后再试", msg, err, wait)
+			} else {
+				log.Printf("[hub] disconnected: %v — reconnecting in %s", err, wait)
+			}
 			select {
 			case <-ctx.Done():
 				return nil
-			case <-time.After(backoff):
+			case <-time.After(wait):
 			}
-			if backoff < 60*time.Second {
-				backoff *= 2
-			}
+			backoff = next
 			continue
 		}
-		backoff = 5 * time.Second
+		backoff = initialBackoff
+	}
+}
+
+// dialTarget：这次连哪里、带什么请求头。有设备凭据只用凭据（/a/<agent_id> + Bearer），
+// 绝不退回令牌；否则供应商令牌优先，其次注册码（都放在路径最后一段，和以前一样）。
+// redacted 是打日志用的地址（不含任何凭据）。
+func (c *Client) dialTarget() (target string, header http.Header, redacted string, credential bool, err error) {
+	u, err := url.Parse(c.cfg.HubURL)
+	if err != nil {
+		return "", nil, "", false, fmt.Errorf("parse hub_url: %w", err)
+	}
+	c.authMu.Lock()
+	secret, token, enroll := c.cfg.AgentSecret, c.cfg.SupplierToken, c.cfg.EnrollKey
+	c.authMu.Unlock()
+	header = http.Header{}
+	base := u.Path
+	switch {
+	case secret != "":
+		u.Path = base + "/a/" + c.agentID
+		header.Set("Authorization", "Bearer "+secret)
+		return u.String(), header, u.Scheme + "://" + u.Host + u.Path + " (device credential)", true, nil
+	case token != "":
+		u.Path = base + "/" + token
+		return u.String(), header, u.Scheme + "://" + u.Host + base + "/<redacted>", false, nil
+	default:
+		u.Path = base + "/" + enroll
+		return u.String(), header, u.Scheme + "://" + u.Host + base + "/<enroll-key redacted>", false, nil
 	}
 }
 
 // connectAndServe opens the websocket, sends register, and runs the read +
 // heartbeat loops until the socket closes or ctx is cancelled.
 func (c *Client) connectAndServe(ctx context.Context) error {
-	target, err := url.Parse(c.cfg.HubURL)
-	if err != nil {
-		return fmt.Errorf("parse hub_url: %w", err)
+	if c.agentID == "" {
+		c.agentID = fmt.Sprintf("agent-%s-%d", c.hostname, time.Now().UnixNano())
 	}
-	// Append the token as the final path segment.
-	target.Path = target.Path + "/" + c.cfg.SupplierToken
-	log.Printf("[hub] dialing %s://%s%s", target.Scheme, target.Host, "/api/p2p/ws/<redacted>")
+	target, header, redacted, credential, err := c.dialTarget()
+	if err != nil {
+		return err
+	}
+	log.Printf("[hub] dialing %s", redacted)
 
 	dialer := websocket.Dialer{
 		HandshakeTimeout: 10 * time.Second,
 	}
-	conn, _, err := dialer.DialContext(ctx, target.String(), http.Header{})
+	conn, resp, err := dialer.DialContext(ctx, target, header)
 	if err != nil {
+		if credential && resp != nil && resp.StatusCode == http.StatusUnauthorized {
+			return ErrCredentialRejected
+		}
+		if resp != nil {
+			return fmt.Errorf("dial: %w (HTTP %d)", err, resp.StatusCode)
+		}
 		return fmt.Errorf("dial: %w", err)
 	}
 	defer conn.Close()
@@ -152,7 +246,65 @@ func (c *Client) sendRegister() error {
 		payload["mac"] = info
 		payload["memory_gb"] = info.MemoryGB
 	}
+	c.addEnrollFields(payload)
 	return c.sendJSON(payload)
+}
+
+// addEnrollFields：声明能接设备凭据；还在用令牌 / 注册码登记时，带上 --name 给的初始设备名。
+func (c *Client) addEnrollFields(payload map[string]interface{}) {
+	payload["capabilities"] = []string{CapCredential}
+	c.authMu.Lock()
+	enrolling := c.cfg.AgentSecret == ""
+	name := c.cfg.Name
+	c.authMu.Unlock()
+	if enrolling && name != "" {
+		payload["name"] = name
+	}
+}
+
+// handleCredential：hub 下发的设备凭据。核对 agentId 和格式 → 原子写回配置（删掉令牌 / 注册码）→
+// 改内存里的凭据 → 回 credential_ack。写不进去就不回 ack、继续用原来的令牌 / 注册码（hub 下次会重新下发）。
+func (c *Client) handleCredential(generic map[string]interface{}) {
+	agentID, _ := generic["agentId"].(string)
+	secret, _ := generic["secret"].(string)
+	if agentID == "" || agentID != c.agentID {
+		log.Printf("[hub] credential for another agent_id ignored")
+		return
+	}
+	if !validSecret(secret) {
+		log.Printf("[hub] credential with unexpected format ignored")
+		return
+	}
+	if c.ConfigPath == "" {
+		log.Printf("[hub] got a device credential but no config path to save it; keeping the current token")
+		return
+	}
+	if err := config.SaveCredential(c.ConfigPath, agentID, secret); err != nil {
+		log.Printf("[hub] could not save the device credential to %s: %v — keeping the current token / enroll key", c.ConfigPath, err)
+		return
+	}
+	c.authMu.Lock()
+	c.cfg.AgentSecret = secret
+	c.cfg.SupplierToken = ""
+	c.cfg.EnrollKey = ""
+	c.cfg.AgentID = agentID
+	c.authMu.Unlock()
+	log.Printf("[hub] 已保存这台设备的凭据（%s），供应商令牌 / 注册码已从配置中删除；之后用设备凭据连接", c.ConfigPath)
+	if err := c.sendJSON(map[string]interface{}{"type": "credential_ack"}); err != nil {
+		log.Printf("[hub] credential_ack not sent: %v", err)
+	}
+}
+
+func validSecret(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for _, r := range s {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *Client) heartbeatLoop(ctx context.Context) error {
@@ -315,6 +467,9 @@ func (c *Client) dispatch(raw []byte) {
 	case "prefetch":
 		sha, _ := generic["frpc_sha256"].(string)
 		c.handler.OnPrefetch(toStringList(generic["images"]), toStringList(generic["frpc_urls"]), sha)
+
+	case "credential":
+		c.handleCredential(generic)
 
 	case "ping":
 		_ = c.sendJSON(map[string]interface{}{"type": "pong", "agent_id": c.agentID})

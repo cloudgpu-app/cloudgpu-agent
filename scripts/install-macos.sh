@@ -3,8 +3,14 @@
 # ------------------------------------------------
 # 用法（在要出租的那台 Mac 上，用管理员账号打开「终端」）：
 #   curl -fsSL https://cloudgpu.app/install-macos.sh | sudo bash -s <SUPPLIER_TOKEN>
+#   批量（商家后台的注册码，多台 Mac 用同一条命令）：
+#   curl -fsSL https://cloudgpu.app/install-macos.sh | sudo bash -s -- --enroll <注册码> --yes --toolkit [--name "<设备名>"]
 #
-# 选项：
+# 选项（顺序随意，--name 可以放在最后）：
+#   --enroll <注册码>                  用批量注册码（cgek_ 开头）登记，代替供应商 token
+#   --name <设备名>                    首次登记时的设备名（最多 64 个字符；之后以商家后台改的为准）
+#   --yes, -y                          不问任何问题（批量安装用）；和 --toolkit 一起用时工具包脚本不读键盘
+#   --toolkit                          装完 agent 后接着以你的管理员账号运行预装 AI 工具包脚本
 #   --dry-run                          只打印要执行的命令，不改动这台机器（不需要 root）
 #   --force                            有租约在进行（或上一个租户还没清掉）时也照样升级
 #   --binary <文件>                    用本地的 agent 二进制，不下载（仍然校验 sha256）
@@ -14,13 +20,16 @@
 # 做的事：
 #   1. 检查：root、macOS 13 及以上、Apple 芯片（arm64）、不是虚拟机。
 #   2. 下载 darwin/arm64 的 cloudgpu-agent，校验 sha256，对不上就拒绝安装。
-#   3. 写 /etc/cloudgpu-agent/config.yaml（权限 600，runtime: macos）。
+#   3. 写 /etc/cloudgpu-agent/config.yaml（权限 600，runtime: macos）。agent 第一次连上后，
+#      会把 token / 注册码换成这台设备自己的凭据（agent_secret），配置里的 token / 注册码随之删掉。
 #   4. 装到 /usr/local/cloudgpu-agent/bin/cloudgpu-agent。
 #   5. 写 LaunchDaemon /Library/LaunchDaemons/app.cloudgpu.agent.plist，以 root 运行，
 #      开机自动启动，退出自动拉起。
 #   6. launchctl bootstrap 启动，并等它连上 CloudGPU。
+#   7. 加了 --toolkit：下载 https://cloudgpu.app/macos-ai-toolkit.sh，以运行 sudo 的那个管理员账号执行。
+#      工具包失败时 agent 照样装好，脚本最后以退出码 3 结束（批量循环据此找出要补装工具包的机器）。
 #
-# 可以重复运行：已经装过的话原地升级（保留 supplier token 和 agent_id）。
+# 可以重复运行：已经装过的话原地升级（保留设备凭据 / supplier token / 注册码、agent_id 和设备名）。
 # 卸载：scripts/uninstall-macos.sh（会先确认没有租户留在这台机器上）。
 #
 # 本脚本兼容 macOS 自带的 bash 3.2：不用关联数组，不用 ${x,,}，set -u 下不展开空数组。
@@ -28,12 +37,17 @@
 set -euo pipefail
 
 AGENT_VERSION="0.3.0"   # 发新版时和下面的 PINNED_SHA256 一起改
+# 上面这个版本的 agent 能不能用设备凭据 / 批量注册码（register 带 agent-credential）。
+# 0.3.0 还没发布，发布时必须包含设备凭据那批改动；要是发布的版本不含，把这里改成 0：
+# 改成 0 后 --enroll、只有设备凭据的配置都会被拒绝（老 agent 读不了这种配置，装上也连不上）。
+AGENT_SUPPORTS_CREDENTIAL=1
 # darwin-arm64 二进制解压后的 sha256。还没发布时留空：留空就拒绝安装（未知的事实不能当成已知）。
 # 发布时：shasum -a 256 cloudgpu-agent-darwin-arm64-<版本>，填到这里。
 PINNED_SHA256=""
 ARCH_TAG="darwin-arm64"
 HUB_HOST="cloudgpu.app"
 HUB_URL="${CLOUDGPU_HUB_URL:-wss://${HUB_HOST}/api/p2p/ws}"
+TOOLKIT_URL="https://${HUB_HOST}/macos-ai-toolkit.sh"
 # 和 Linux 安装脚本同一套发布地址：先走 dl.cloudgpu.app:7002（.gz），再走主域名 /releases/。
 AGENT_URL_BASE="${CLOUDGPU_AGENT_URL:-https://${HUB_HOST}/releases}"
 DL_DIRECT_BASE="https://dl.cloudgpu.app:7002/releases"
@@ -64,6 +78,11 @@ die() { c_red "错误：$1" >&2; exit 1; }
 usage() {
   cat <<USAGE
 用法：sudo bash install-macos.sh <SUPPLIER_TOKEN> [选项]
+      sudo bash install-macos.sh --enroll <注册码> [选项]
+  --enroll <注册码>                  用批量注册码（cgek_ 开头）登记，代替供应商 token
+  --name <设备名>                    首次登记时的设备名（最多 64 个字符）
+  --yes, -y                          不问任何问题（批量安装用）
+  --toolkit                          装完 agent 后接着运行预装 AI 工具包脚本（失败时退出码 3）
   --dry-run                          只打印要执行的命令，不改动这台机器
   --force                            有租约在进行时也照样升级（会中断租户）
   --binary <文件>                    用本地的 agent 二进制，不下载（仍然校验 sha256）
@@ -79,9 +98,24 @@ FORCE=0
 ALLOW_VIRTUAL=0
 NO_TENANT_ADMIN=0
 LOCAL_BINARY=""
+ENROLL_KEY=""
+DEVICE_NAME=""
+NAME_GIVEN=0
+ASSUME_YES=0
+WITH_TOOLKIT=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) DRY_RUN=1 ;;
+    --enroll)
+      [ $# -ge 2 ] || die "--enroll 后面要跟注册码"
+      ENROLL_KEY="$2"; shift ;;
+    --enroll=*) ENROLL_KEY="${1#--enroll=}" ;;
+    --name)
+      [ $# -ge 2 ] || die "--name 后面要跟设备名"
+      DEVICE_NAME="$2"; NAME_GIVEN=1; shift ;;
+    --name=*) DEVICE_NAME="${1#--name=}"; NAME_GIVEN=1 ;;
+    -y|--yes) ASSUME_YES=1 ;;
+    --toolkit) WITH_TOOLKIT=1 ;;
     --force) FORCE=1 ;;
     --allow-virtual-for-internal-test) ALLOW_VIRTUAL=1 ;;
     --no-tenant-admin) NO_TENANT_ADMIN=1 ;;
@@ -118,16 +152,18 @@ run() {
 }
 
 # write_file 路径 权限：从标准输入写文件。先写同目录下的临时文件再改名，写到一半不会留下半个文件。
-# --dry-run 时打印路径和内容；内容里的 token 换成 ***（token 已校验过只含字母数字 - _，可以直接放进 sed）。
+# --dry-run 时打印路径和内容；内容里的 token / 注册码 / 设备凭据都换成 ***
+# （三者都校验过只含字母数字 - _，可以直接放进 sed）。
+SECRET=""
 write_file() {
   dest="$1"; mode="$2"
   if [ "$DRY_RUN" = 1 ]; then
     printf '+ write %s (mode %s, owner root:wheel)\n' "$dest" "$mode"
-    if [ -n "$TOKEN" ]; then
-      sed "s/${TOKEN}/***/g; s/^/|   /"
-    else
-      sed 's/^/|   /'
-    fi
+    mask=""
+    for v in "$TOKEN" "$ENROLL_KEY" "$SECRET"; do
+      [ -n "$v" ] && mask="${mask}s/${v}/***/g; "
+    done
+    sed "${mask}s/^/|   /"
     return 0
   fi
   tmp="${dest}.tmp.$$"
@@ -203,29 +239,95 @@ if command -v pmset >/dev/null 2>&1; then
   fi
 fi
 
-# ---- 2. Token 和现有配置 -----------------------------------------------------
-# 重装 / 升级：没给 token 就沿用现有配置里的；agent_id 一律沿用，hub 才认得这是同一台机器。
+# ---- 2. 凭据和现有配置 -------------------------------------------------------
+# 重装 / 升级：命令里没给 token / 注册码，就沿用现有配置里的（设备凭据优先，其次 token，再次注册码）；
+# agent_id 一律沿用，hub 才认得这是同一台机器。命令里给了新的 token / 注册码，就用新的重新登记
+# （同一家的设备 hub 会重新下发凭据），旧的设备凭据不再写回。
 yaml_value() {  # yaml_value 键 文件：取顶层「键: 值」的值，去掉两端引号
   # 末尾 || true：pipefail 下 head 提前关管道不能让整个脚本退出。
   sed -n "s/^$1:[[:space:]]*//p" "$2" 2>/dev/null | head -n 1 | sed 's/^"\(.*\)"$/\1/; s/^'"'"'\(.*\)'"'"'$/\1/' || true
 }
 OLD_AGENT_ID=""
 OLD_TENANT_ADMIN=""
+OLD_SECRET=""
+OLD_TOKEN=""
+OLD_ENROLL=""
+OLD_NAME=""
 if [ -f "$(p "$CONFIG_FILE")" ]; then
-  [ -n "$TOKEN" ] || TOKEN="$(yaml_value supplier_token "$(p "$CONFIG_FILE")")"
   OLD_AGENT_ID="$(yaml_value agent_id "$(p "$CONFIG_FILE")")"
   OLD_TENANT_ADMIN="$(yaml_value mac_tenant_admin "$(p "$CONFIG_FILE")")"
+  OLD_SECRET="$(yaml_value agent_secret "$(p "$CONFIG_FILE")")"
+  OLD_TOKEN="$(yaml_value supplier_token "$(p "$CONFIG_FILE")")"
+  OLD_ENROLL="$(yaml_value enroll_key "$(p "$CONFIG_FILE")")"
+  # 设备名是单引号写的（' 写成 ''）
+  OLD_NAME="$(yaml_value name "$(p "$CONFIG_FILE")" | sed "s/''/'/g")"
 fi
-if [ -z "$TOKEN" ]; then
-  die "用法：curl -fsSL https://${HUB_HOST}/install-macos.sh | sudo bash -s <SUPPLIER_TOKEN>
-       （token 在 https://${HUB_HOST}/suppliers/signup 获取）"
-fi
-case "$TOKEN" in
-  *[!A-Za-z0-9_-]*) die "token 格式不对：只能包含字母、数字、- 和 _。请从商家后台原样复制。" ;;
-esac
+[ -z "$TOKEN" ] || [ -z "$ENROLL_KEY" ] || die "供应商 token 和 --enroll 注册码只能给一个。"
 case "$OLD_AGENT_ID" in
   *[!A-Za-z0-9._-]*) die "现有配置里的 agent_id 含有意外字符：${OLD_AGENT_ID}。请联系 suppliers@${HUB_HOST}。" ;;
 esac
+AUTH_KIND=""
+if [ -n "$TOKEN" ]; then
+  AUTH_KIND="token"
+elif [ -n "$ENROLL_KEY" ]; then
+  AUTH_KIND="enroll"
+elif [ -n "$OLD_SECRET" ] && [ -n "$OLD_AGENT_ID" ]; then
+  AUTH_KIND="secret"; SECRET="$OLD_SECRET"
+elif [ -n "$OLD_TOKEN" ]; then
+  AUTH_KIND="token"; TOKEN="$OLD_TOKEN"
+elif [ -n "$OLD_ENROLL" ]; then
+  AUTH_KIND="enroll"; ENROLL_KEY="$OLD_ENROLL"
+else
+  die "用法：curl -fsSL https://${HUB_HOST}/install-macos.sh | sudo bash -s <SUPPLIER_TOKEN>
+       或：  curl -fsSL https://${HUB_HOST}/install-macos.sh | sudo bash -s -- --enroll <注册码> --yes
+       （token 和注册码在 https://${HUB_HOST}/suppliers/dashboard 获取）"
+fi
+case "$AUTH_KIND" in
+  token)
+    case "$TOKEN" in
+      *[!A-Za-z0-9_-]*) die "token 格式不对：只能包含字母、数字、- 和 _。请从商家后台原样复制。" ;;
+    esac ;;
+  enroll)
+    EK_HEX="${ENROLL_KEY#cgek_}"
+    case "$ENROLL_KEY" in
+      cgek_*) ;;
+      *) die "注册码格式不对：应该是 cgek_ 开头。请从商家后台原样复制。" ;;
+    esac
+    case "$EK_HEX" in
+      *[!0-9a-f]*) die "注册码格式不对：cgek_ 后面应该是 48 位小写十六进制。请从商家后台原样复制。" ;;
+    esac
+    [ "${#EK_HEX}" -eq 48 ] || die "注册码格式不对：cgek_ 后面应该是 48 位小写十六进制。请从商家后台原样复制。" ;;
+  secret)
+    case "$SECRET" in
+      *[!0-9a-f]*) die "现有配置里的 agent_secret 格式不对。请在商家后台复制安装命令重新登记。" ;;
+    esac
+    [ "${#SECRET}" -eq 64 ] || die "现有配置里的 agent_secret 格式不对。请在商家后台复制安装命令重新登记。" ;;
+esac
+if [ "$AUTH_KIND" != "token" ] && [ "$AGENT_SUPPORTS_CREDENTIAL" != 1 ]; then
+  die "这一版安装脚本带的 agent（${AGENT_VERSION}）还不支持注册码 / 设备凭据。请改用供应商 token 安装，或稍后重试。"
+fi
+
+# 设备名：命令里给了就用（去掉控制字符和两端空白；超过 64 个字符就不带，之后在商家后台改）；没给沿用现有配置里的。
+clean_name() {
+  printf '%s' "$1" | LC_ALL=C tr -d '\000-\037\177' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'
+}
+name_chars() {  # 字符数（UTF-8）；系统没有 UTF-8 locale 时按字节数，只会偏大
+  best=${#1}
+  for loc in en_US.UTF-8 C.UTF-8; do
+    n="$( (LC_ALL=$loc; printf '%s' "${#1}") 2>/dev/null || true)"
+    case "$n" in ''|*[!0-9]*) ;; *) [ "$n" -lt "$best" ] && best=$n ;; esac
+  done
+  printf '%s' "$best"
+}
+if [ "$NAME_GIVEN" = 1 ]; then
+  DEVICE_NAME="$(clean_name "$DEVICE_NAME")"
+  if [ "$(name_chars "$DEVICE_NAME")" -gt 64 ]; then
+    c_yellow "  [!] 设备名超过 64 个字符，这次不带设备名；可以之后在商家后台改名。"
+    DEVICE_NAME=""
+  fi
+else
+  DEVICE_NAME="$(clean_name "$OLD_NAME")"
+fi
 
 # ---- 3. 有租户时不升级 -------------------------------------------------------
 # 升级要重启 agent：租约中途重启，agent 启动时会把租户账号当孤儿删掉，正在用的客户就断了。
@@ -325,7 +427,19 @@ fi
 {
   printf '# CloudGPU agent 配置（macOS 整机出租），由 install-macos.sh 生成；重新安装会覆盖。\n'
   printf 'hub_url: %s\n' "$HUB_URL"
-  printf 'supplier_token: "%s"\n' "$TOKEN"
+  case "$AUTH_KIND" in
+    secret)
+      printf '# 这台设备自己的凭据（agent 首次登记后由 CloudGPU 下发）。\n'
+      printf 'agent_secret: "%s"\n' "$SECRET" ;;
+    enroll)
+      printf '# 批量注册码：agent 第一次连上后换成这台设备自己的凭据，这一行会被删掉。\n'
+      printf 'enroll_key: "%s"\n' "$ENROLL_KEY" ;;
+    *)
+      printf 'supplier_token: "%s"\n' "$TOKEN" ;;
+  esac
+  if [ -n "$DEVICE_NAME" ]; then
+    printf "name: '%s'\n" "$(printf '%s' "$DEVICE_NAME" | sed "s/'/''/g")"
+  fi
   printf 'runtime: macos\n'
   printf '# 个人商家必须整机出租；只有 CloudGPU 内部测试才会是 true。\n'
   printf 'allow_virtual: %s\n' "$VIRT_VALUE"
@@ -423,6 +537,65 @@ else
   c_yellow "  请查看日志：sudo tail -n 50 ${LOG_FILE}"
 fi
 bar
+
+# ---- 10. 预装 AI 工具包（--toolkit）-----------------------------------------
+# 工具包要以商家自己的管理员账号运行（它拒绝 root，中途自己 sudo -v 问一次密码，最后调 agent 记基线）。
+# 账号取运行 sudo 的那个人（SUDO_USER），没有就取当前登录在屏幕前的用户；都不是普通账号就不跑。
+# 不改 sudoers、不替商家输密码。失败不影响 agent，脚本最后退出码 3。
+TOOLKIT_STATE=""   # ""=没要求  ok  failed
+if [ "$WITH_TOOLKIT" = 1 ]; then
+  TK_USER="${SUDO_USER:-}"
+  if [ -z "$TK_USER" ] || [ "$TK_USER" = root ]; then
+    TK_USER="$(stat -f%Su /dev/console 2>/dev/null || true)"
+  fi
+  case "$TK_USER" in
+    ''|root|loginwindow|_*) TK_USER="" ;;
+    *[!A-Za-z0-9._-]*) TK_USER="" ;;
+  esac
+  # --yes：工具包不读键盘（批量 SSH 没有终端）；否则从终端读（curl | bash 时标准输入是脚本本身）。
+  TK_IN="/dev/null"
+  if [ "$ASSUME_YES" != 1 ] && { : </dev/tty; } 2>/dev/null; then
+    TK_IN="/dev/tty"
+  fi
+  if [ -z "$TK_USER" ]; then
+    c_yellow "  [!] 找不到运行工具包的管理员账号（请用自己的管理员账号运行 sudo，不要直接用 root）。"
+    TOOLKIT_STATE="failed"
+  elif [ "$DRY_RUN" = 1 ]; then
+    run curl -fsSL --retry 3 -m 120 -o /tmp/cloudgpu-macos-ai-toolkit.sh "$TOOLKIT_URL"
+    run sudo -u "$TK_USER" -H bash /tmp/cloudgpu-macos-ai-toolkit.sh
+    printf '#   （标准输入：%s）\n' "$TK_IN"
+    TOOLKIT_STATE="ok"
+  else
+    c_blue "  以 ${TK_USER} 运行预装 AI 工具包（会问一次 ${TK_USER} 的管理员密码）"
+    TK_FILE="$(mktemp /tmp/cloudgpu-macos-ai-toolkit.XXXXXX)"
+    if curl -fsSL --retry 3 -m 120 -o "$TK_FILE" "$TOOLKIT_URL" && [ -s "$TK_FILE" ]; then
+      chmod 644 "$TK_FILE"
+      if sudo -u "$TK_USER" -H bash "$TK_FILE" <"$TK_IN"; then
+        TOOLKIT_STATE="ok"
+      else
+        TOOLKIT_STATE="failed"
+      fi
+    else
+      c_yellow "  [!] 下载 ${TOOLKIT_URL} 失败。"
+      TOOLKIT_STATE="failed"
+    fi
+    rm -f "$TK_FILE"
+  fi
+  if [ "$TOOLKIT_STATE" = ok ]; then
+    c_green "  [ok] 预装 AI 工具包"
+  else
+    c_yellow "  [!] 预装 AI 工具包没有装好；agent 已经装好在运行。请按下面第 5 步手动补装。"
+  fi
+  bar
+fi
+if [ "$TOOLKIT_STATE" = ok ]; then
+  TOOLKIT_STEP="5. 预装 AI 工具包已由 --toolkit 装好；之后要更新时再运行一次 macos-ai-toolkit.sh。"
+else
+  TOOLKIT_STEP="5. 安装预装 AI 工具包（必需）：用你自己的管理员账号、不加 sudo 运行
+         curl -fsSL ${TOOLKIT_URL} -o macos-ai-toolkit.sh
+         bash macos-ai-toolkit.sh"
+fi
+
 cat <<NEXT
 
   接下来请你手动完成（详见 docs/macos-merchant.md）：
@@ -432,9 +605,7 @@ cat <<NEXT
     3. 如果之后日志里出现 home_still_exists / tenant_still_exists，
        请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」里添加 ${BINARY_PATH}。
     4. 不要登录 cg 开头的租户账号，也不要删除 ${STATE_DIR}。
-    5. 安装预装 AI 工具包（必需）：用你自己的管理员账号、不加 sudo 运行
-         curl -fsSL https://${HUB_HOST}/macos-ai-toolkit.sh -o macos-ai-toolkit.sh
-         bash macos-ai-toolkit.sh
+    ${TOOLKIT_STEP}
 
   商家后台：https://${HUB_HOST}/suppliers/dashboard
   日志：    sudo tail -f ${LOG_FILE}
@@ -443,3 +614,6 @@ cat <<NEXT
   卸载：    curl -fsSL https://${HUB_HOST}/uninstall-macos.sh | sudo bash
 
 NEXT
+if [ "$TOOLKIT_STATE" = failed ]; then
+  exit 3
+fi

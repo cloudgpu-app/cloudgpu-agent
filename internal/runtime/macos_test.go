@@ -71,7 +71,10 @@ func testHandler(t *testing.T, f *fakeMac) *macHandler {
 	h.exec = f.exec
 	h.listening = func(string) bool { return true }
 	h.ps = func() (string, error) { t.Fatal("ps must not run in this test"); return "", nil }
-	h.toolkitScan = func() []toolkit.Item { return nil } // 不读这台测试机的真实文件系统
+	// 不读这台测试机的真实文件系统
+	h.toolkitCheck = func(toolkit.CheckInput) toolkit.Result { return toolkit.Result{Status: toolkit.StatusOK} }
+	h.readRecord = func() []byte { return nil }
+	h.recordStamp = func() string { return "" }
 	return h
 }
 
@@ -345,14 +348,18 @@ func TestReleaseCode(t *testing.T) {
 	}
 }
 
-// 空闲时 mac 字段的确切形状：hub 靠 claim_id == null 判断空闲；不跑 ps；工具包还没检测完时是 []。
+// 空闲时 mac 字段的确切形状：hub 靠 claim_id == null 判断空闲；不跑 ps；
+// 工具包还没检查完时 toolkit 是 []、toolkitStatus 是 checking、toolkitMissing 是 []。
 func TestIdleMacStatusJSON(t *testing.T) {
 	h := testHandler(t, newFakeMac())
+	block := make(chan struct{})
+	defer close(block)
+	h.toolkitCheck = func(toolkit.CheckInput) toolkit.Result { <-block; return toolkit.Result{Status: toolkit.StatusOK} }
 	b, err := json.Marshal(h.MacStatus())
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := `{"claim_id":null,"tenant":null,"release_error":null,"orphan_pending":false,"procs":[],"toolkit":[]}`
+	want := `{"claim_id":null,"tenant":null,"release_error":null,"orphan_pending":false,"procs":[],"toolkit":[],"toolkitStatus":"checking","toolkitMissing":[]}`
 	if string(b) != want {
 		t.Fatalf("got  %s\nwant %s", b, want)
 	}

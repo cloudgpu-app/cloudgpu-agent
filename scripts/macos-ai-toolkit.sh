@@ -10,6 +10,9 @@
 #   --dry-run          只打印要执行的命令，不改动这台机器
 #   --force            有租约在进行（或上一个租户还没清掉）时也照样安装 / 更新
 #   --update-comfyui   ComfyUI 已装好时也重新下载最新版（默认已装且签名有效就跳过）
+#   --reinstall        全部重装（brew reinstall、npm 先卸再装、ComfyUI 重新下载）：
+#                      agent 报某个工具被改过时用它修复
+#   --rebaseline       不安装，只重新记录完整性基线：看过 agent 报的每一条残留、确认都是你自己装的或已经处理掉之后再用
 #
 # 做的事：
 #   1. 检查：macOS 13 及以上、Apple 芯片（arm64）、不是 root、Xcode 命令行工具已装、没有租约在进行。
@@ -22,6 +25,9 @@
 #   7. /etc/paths.d/cloudgpu-homebrew：每个账号（包括之后新建的租户账号）登录后 PATH 里都有 /opt/homebrew/bin。
 #   8. 权限：工具对其他账号「可读、可执行、不可写」，并用 nobody 账号实测一遍。
 #   9. 写清单 /Library/Application Support/CloudGPU/toolkit.json（工具名、版本、检测时间），agent 每小时读一次。
+#  10. 调 agent 记录完整性基线（sudo cloudgpu-agent -toolkit-record）：每个命令行工具安装目录的摘要、
+#      每个 App 的签名身份，以及开机自启项、sudoers、全局 shell 配置等的现状。整机租户默认是管理员，
+#      agent 每次退租后都拿这份基线全面比对，不一致就不上架，等你处理。需要先装好 agent。
 #
 # 不做的事：不下载来源不明的东西，不关 Gatekeeper，不改 SIP，不去掉任何 App 的隔离属性，
 # 不碰用户账号，不替任何人登录 Claude / OpenAI / Google 账号。
@@ -46,6 +52,8 @@ MANIFEST_DIR="/Library/Application Support/CloudGPU"
 MANIFEST="${MANIFEST_DIR}/toolkit.json"
 PATHS_FILE="/etc/paths.d/cloudgpu-homebrew"
 CLAIM_FILE="/var/db/cloudgpu-agent/mac-claim.json"   # 有这个文件 = 有租户账号还在这台机器上
+AGENT_BIN="/usr/local/cloudgpu-agent/bin/cloudgpu-agent"
+INTEGRITY="${MANIFEST_DIR}/toolkit-integrity.json"   # 完整性基线，由 agent 写
 
 # 工具清单，一行一个：名字|方式|来源|检测路径
 # 名字是固定 id，agent（internal/toolkit）和后端（MacPreinstalledTool）按同一份白名单认，改这里要三处一起改。
@@ -96,6 +104,8 @@ usage() {
   --dry-run          只打印要执行的命令，不改动这台机器
   --force            有租约在进行时也照样安装 / 更新（会影响正在用机器的租户）
   --update-comfyui   ComfyUI 已装好时也重新下载最新版
+  --reinstall        全部重装（修复被改过的工具）
+  --rebaseline       不安装，只重新记录完整性基线（确认残留都已处理之后）
 USAGE
 }
 
@@ -104,9 +114,12 @@ MODE="install"
 DRY_RUN=0
 FORCE=0
 UPDATE_COMFYUI=0
+REINSTALL=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --check) MODE="check" ;;
+    --rebaseline) MODE="rebaseline" ;;
+    --reinstall) REINSTALL=1; UPDATE_COMFYUI=1 ;;
     --dry-run) DRY_RUN=1 ;;
     --force) FORCE=1 ;;
     --update-comfyui) UPDATE_COMFYUI=1 ;;
@@ -304,7 +317,15 @@ EOF
     printf '  [缺]   %-15s %-14s %s（清单）\n' "manifest" "-" "$MANIFEST"
     MISSING=$((MISSING + 1))
   fi
+  if [ -s "$(p "$INTEGRITY")" ]; then
+    printf '  [ok]   %-15s %-14s %s\n' "integrity" "-" "$INTEGRITY"
+  else
+    printf '  [缺]   %-15s %-14s %s（完整性基线，安装时由 agent 记录）\n' "integrity" "-" "$INTEGRITY"
+    MISSING=$((MISSING + 1))
+  fi
   bar
+  printf '  这里只看「装了没有、租户能不能用」。和基线逐项比对、找退租后的残留（要管理员密码）：\n'
+  printf '    sudo %s -toolkit-verify\n' "$AGENT_BIN"
   if [ "$MISSING" = 0 ]; then
     c_green "  全部就绪。"
     exit 0
@@ -371,6 +392,47 @@ fi
 FAILED=""
 fail() { FAILED="${FAILED} $1"; c_red "  [失败] $1：$2"; }
 
+# record_baseline：调 agent（root）记录完整性基线。agent 每次退租后拿它全面比对。
+record_baseline() {
+  if [ "$DRY_RUN" = 1 ]; then
+    if [ "$FORCE" = 1 ]; then
+      run sudo "$AGENT_BIN" -toolkit-record -force
+    else
+      run sudo "$AGENT_BIN" -toolkit-record
+    fi
+    return 0
+  fi
+  if [ ! -x "$AGENT_BIN" ]; then
+    fail integrity "没有找到 agent（${AGENT_BIN}）。请先安装 agent（install-macos.sh），再重新运行本脚本记录基线。"
+    return 0
+  fi
+  if [ "$FORCE" = 1 ]; then
+    sudo "$AGENT_BIN" -toolkit-record -force || fail integrity "记录完整性基线失败"
+  else
+    sudo "$AGENT_BIN" -toolkit-record || fail integrity "记录完整性基线失败"
+  fi
+}
+
+if [ "$MODE" = "rebaseline" ]; then
+  step "重新记录完整性基线（不安装、不更新）"
+  c_yellow "  只在你看过 agent 报的每一条（sudo ${AGENT_BIN} -toolkit-verify），确认都是你自己装的或已经处理掉之后再记录："
+  c_yellow "  记录等于告诉 agent「现在这样是正常的」。"
+  record_baseline
+  bar
+  if [ -n "$FAILED" ]; then
+    c_red "  没有记录成功：${FAILED}"
+    bar
+    exit 1
+  fi
+  if [ "$DRY_RUN" = 1 ]; then
+    c_yellow "  --dry-run 结束，没有改动这台机器。"
+  else
+    c_green "  完成：基线已更新，agent 会在下一次心跳时重新检查。"
+  fi
+  bar
+  exit 0
+fi
+
 # ---- Homebrew -----------------------------------------------------------------
 step "安装 / 更新 Homebrew（${BREW_PREFIX}）"
 if [ -x "$(p "$BREW")" ]; then
@@ -393,7 +455,10 @@ export HOMEBREW_NO_AUTO_UPDATE=1
 step "安装 / 更新命令行工具（Homebrew formula）"
 while IFS='|' read -r name kind src path <&3; do
   [ "$kind" = "formula" ] || continue
-  if [ -d "$(p "${BREW_PREFIX}/Cellar/${src}")" ]; then
+  if [ -d "$(p "${BREW_PREFIX}/Cellar/${src}")" ] && [ "$REINSTALL" = 1 ]; then
+    c_blue "  重装 ${src}"
+    run "$BREW" reinstall "$src" || fail "$name" "brew reinstall ${src} 失败"
+  elif [ -d "$(p "${BREW_PREFIX}/Cellar/${src}")" ]; then
     c_blue "  更新 ${src}"
     run "$BREW" upgrade "$src" || fail "$name" "brew upgrade ${src} 失败"
   else
@@ -408,7 +473,10 @@ EOF
 step "安装 / 更新桌面 App（Homebrew cask）"
 while IFS='|' read -r name kind src path <&3; do
   [ "$kind" = "cask" ] || continue
-  if [ -d "$(p "${BREW_PREFIX}/Caskroom/${src}")" ]; then
+  if [ -d "$(p "${BREW_PREFIX}/Caskroom/${src}")" ] && [ "$REINSTALL" = 1 ]; then
+    c_blue "  重装 ${src}"
+    run "$BREW" reinstall --cask "$src" || fail "$name" "brew reinstall --cask ${src} 失败"
+  elif [ -d "$(p "${BREW_PREFIX}/Caskroom/${src}")" ]; then
     c_blue "  更新 ${src}"
     # 这些 App 都会自己更新，brew 默认跳过；租户账号没有权限替换 /Applications 里的 App，所以由这里更新。
     run "$BREW" upgrade --cask --greedy-auto-updates "$src" || fail "$name" "brew upgrade --cask ${src} 失败"
@@ -436,7 +504,13 @@ while IFS='|' read -r name kind src path <&3; do
         continue ;;
     esac
   fi
-  c_blue "  安装 / 更新 ${src}"
+  if [ "$REINSTALL" = 1 ] && { [ -e "$f" ] || [ -L "$f" ]; }; then
+    # 同一版本 npm install 不会重写文件：先卸再装，才能修复被改过的文件。
+    c_blue "  重装 ${src}"
+    run "$NPM" uninstall -g --no-fund --no-audit "$src" || fail "$name" "npm uninstall -g ${src} 失败"
+  else
+    c_blue "  安装 / 更新 ${src}"
+  fi
   run "$NPM" install -g --no-fund --no-audit "${src}@latest" || fail "$name" "npm install -g ${src} 失败"
 done 3<<EOF
 $(catalog)
@@ -609,6 +683,9 @@ else
 fi
 c_green "  [ok] 清单已写入（agent 启动时和之后每小时读一次，上报给 CloudGPU 展示在货架上）"
 
+step "记录完整性基线（agent 每次退租后拿它全面比对）"
+record_baseline
+
 bar
 if [ "$DRY_RUN" = 1 ]; then
   c_yellow "  --dry-run 结束，没有改动这台机器。"
@@ -624,7 +701,10 @@ bar
 cat <<NEXT
 
   检查：bash macos-ai-toolkit.sh --check
-  更新：没有租约时重新运行 bash macos-ai-toolkit.sh（建议定期运行）
+  全面比对和残留检查：sudo ${AGENT_BIN} -toolkit-verify
+  更新：没有租约时重新运行 bash macos-ai-toolkit.sh（建议定期运行；运行完会自动重新记录基线）
+  修复被改过的工具：bash macos-ai-toolkit.sh --reinstall
+  看过并处理完残留后：bash macos-ai-toolkit.sh --rebaseline
   租户在这些工具里登录的账号（Claude、OpenAI、Google 等）都保存在租户自己的家目录里，
   退租时 agent 删除租户账号和家目录，登录态随之删除。
 

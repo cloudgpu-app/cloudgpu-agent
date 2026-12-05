@@ -54,14 +54,28 @@ type macHandler struct {
 	statusGen  uint64 // 每次 cacheStatusLocked 加一
 	lastStatus MacStatus
 
-	// 预装 AI 工具包：启动时和之后每小时在后台检测一次（toolkitScan，测试里替换），心跳只读缓存。
-	// 单独一把锁，和开租 / 退租的 mu 互不等待。
-	toolkitScan func() []toolkit.Item
-	now         func() time.Time
-	tkMu        sync.Mutex
-	tkItems     []toolkit.Item
-	tkAt        time.Time // 最近一次检测完成的时间；零值 = 还没检测过
-	tkBusy      bool      // 正在检测
+	// tenantAdmin：整机租户是不是管理员。默认 true（2026-12-05 定）；商家在配置里写
+	// mac_tenant_admin: false 关掉。hub 下发 MAC_ADMIN=0 时这一单也不给。
+	tenantAdmin bool
+
+	// 预装 AI 工具包：启动时、之后每小时、每次退租后在后台全面检查一次（toolkitCheck，测试里替换），
+	// 心跳只读缓存。单独一把锁，和开租 / 退租的 mu 互不等待。见 macstatus.go。
+	toolkitCheck func(toolkit.CheckInput) toolkit.Result
+	readRecord   func() []byte // 读磁盘上的完整性基线原文
+	recordStamp  func() string // 基线和清单的 stat 指纹，变了就马上重查
+	selfFiles    map[string]string
+	now          func() time.Time
+	tkMu         sync.Mutex
+	tkRes        toolkit.Result
+	tkAt         time.Time // 最近一次检查完成的时间；零值 = 还没检查过
+	tkBusy       bool      // 正在检查
+	tkPending    bool      // 检查期间又有人要求退租后检查：这次完了再来一次
+	tkPostLease  bool      // 退租后的检查还没做完：心跳报 checking
+	tkGen        uint64    // 每次要求退租后检查加一
+	tkStamp      string    // 最近一次检查开始时的 recordStamp
+	tkPin        []byte    // 开租时钉住的完整性基线
+	tkPinned     bool
+	tkTaint      *toolkit.Taint // 退租后还没核对完的「钉住的 / 退租时的」基线
 }
 
 type macClaim struct {
@@ -78,10 +92,29 @@ type macClaim struct {
 // 租户账号名：cg + 3~20 位小写字母数字。sysadminctl 和 dscl 都认这种名字。
 var tenantName = regexp.MustCompile(`^cg[a-z0-9]{3,20}$`)
 
+// MacOptions 是 macos 运行时的选项。
+type MacOptions struct {
+	AllowVirtual bool
+	// TenantAdmin：整机租户是不是管理员（配置 mac_tenant_admin，默认 true）。
+	TenantAdmin bool
+	// SelfFiles：agent 自己的二进制、配置、LaunchDaemon。启动时拍快照，退租后比对，被改过就报 persistence。
+	SelfFiles []string
+}
+
 func newMacHandler(allowVirtual bool, stateDir string) *macHandler {
+	return newMacHandlerOpts(MacOptions{AllowVirtual: allowVirtual, TenantAdmin: true}, stateDir)
+}
+
+func newMacHandlerOpts(o MacOptions, stateDir string) *macHandler {
+	scanner := toolkit.New()
+	var self map[string]string
+	if len(o.SelfFiles) > 0 {
+		self = toolkit.FileDigests(o.SelfFiles)
+	}
 	return &macHandler{
-		allowVirt: allowVirtual,
-		stateDir:  stateDir,
+		allowVirt:   o.AllowVirtual,
+		tenantAdmin: o.TenantAdmin,
+		stateDir:    stateDir,
 		exec: func(name string, args ...string) (string, error) {
 			out, err := exec.Command(name, args...).CombinedOutput()
 			return strings.TrimSpace(string(out)), err
@@ -101,8 +134,11 @@ func newMacHandler(allowVirtual bool, stateDir string) *macHandler {
 			out, err := exec.CommandContext(ctx, "/bin/ps", "-Ao", "pcpu=,user=,comm=").Output()
 			return string(out), err
 		},
-		toolkitScan: toolkit.New().Scan,
-		now:         time.Now,
+		toolkitCheck: scanner.Check,
+		readRecord:   scanner.ReadRecordBytes,
+		recordStamp:  scanner.RecordStamp,
+		selfFiles:    self,
+		now:          time.Now,
 	}
 }
 
@@ -132,7 +168,8 @@ func (m *macHandler) Reserve(_ int) (string, error) {
 	return id, nil
 }
 
-// Run 开租。spec.Env 里要有 MAC_USER、MAC_PASSWORD、BRIDGE_TOKEN；MAC_ADMIN=1 时给管理员权限。
+// Run 开租。spec.Env 里要有 MAC_USER、MAC_PASSWORD、BRIDGE_TOKEN。
+// 租户默认是管理员（tenantAdmin）；商家关掉了，或 hub 下发 MAC_ADMIN=0，就建普通账号。
 func (m *macHandler) Run(spec RunSpec) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -155,8 +192,11 @@ func (m *macHandler) Run(spec RunSpec) (string, error) {
 		return "", fmt.Errorf("account %s already exists", user)
 	}
 
+	// 建账号之前钉住完整性基线：管理员租户能改磁盘上的那份，退租后按这份比对。
+	m.toolkitPin()
+	admin := m.tenantAdmin && spec.Env["MAC_ADMIN"] != "0"
 	args := []string{"-addUser", user, "-fullName", "Cloud Mac", "-password", pass}
-	if spec.Env["MAC_ADMIN"] == "1" {
+	if admin {
 		args = append(args, "-admin")
 	}
 	if out, err := m.exec("/usr/sbin/sysadminctl", args...); err != nil {
@@ -198,7 +238,7 @@ func (m *macHandler) Run(spec RunSpec) (string, error) {
 		}
 		m.claim.sshURL = surl
 	}
-	log.Printf("[runtime/macos] lease up claim=%s user=%s desktop=%s ssh=%s", spec.ClaimID, user, url, m.claim.sshURL)
+	log.Printf("[runtime/macos] lease up claim=%s user=%s admin=%v desktop=%s ssh=%s", spec.ClaimID, user, admin, url, m.claim.sshURL)
 	return url, nil
 }
 
@@ -280,6 +320,10 @@ func (m *macHandler) releaseLocked() error {
 		// claim 和状态文件都留着：Reserve 继续拒绝，hub 重发 release 或下次启动 CleanupOrphans 再试。
 		m.releaseErr = ReleaseCode(err)
 		return err
+	}
+	if c.Created {
+		// 租户（可能是管理员）用过这台机器：马上全面检查工具包和残留，检查完之前心跳报 checking。
+		m.toolkitAfterLease(true)
 	}
 	m.claim = nil
 	m.orphan = false
@@ -370,6 +414,8 @@ func (m *macHandler) cleanupOrphansLocked() error {
 			return err
 		}
 		log.Printf("[runtime/macos] removed orphan tenant %s from claim %s", c.User, c.ClaimID)
+		// 上一个进程的租约：这个进程没有开租时钉住的基线，只能按磁盘上的比对。
+		m.toolkitAfterLease(false)
 	}
 	m.claim, m.orphan, m.releaseErr = nil, false, ""
 	_ = os.Remove(m.statePath())

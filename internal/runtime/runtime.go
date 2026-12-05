@@ -87,10 +87,22 @@ func NewHandler(mode string, cacheDir string) Handler {
 	return NewHandlerWith(mode, cacheDir, false)
 }
 
+// MacStateDir 是 macos 运行时的状态目录；里面有 mac-claim.json 就说明有租户账号还在这台机器上。
+const MacStateDir = "/var/db/cloudgpu-agent"
+
+// MacClaimFile 是租约状态文件。
+const MacClaimFile = MacStateDir + "/mac-claim.json"
+
 // NewHandlerWith 多一个 allowVirtual：macos 模式下是否允许在虚拟机里出租（只给 API 平台和内部测试用）。
+// 整机租户默认是管理员；要改用 NewHandlerOpts。
 func NewHandlerWith(mode string, cacheDir string, allowVirtual bool) Handler {
+	return NewHandlerOpts(mode, cacheDir, MacOptions{AllowVirtual: allowVirtual, TenantAdmin: true})
+}
+
+// NewHandlerOpts 带上 macos 运行时的全部选项。
+func NewHandlerOpts(mode string, cacheDir string, mac MacOptions) Handler {
 	if mode == "macos" {
-		return newMacHandler(allowVirtual, "/var/db/cloudgpu-agent")
+		return newMacHandlerOpts(mac, MacStateDir)
 	}
 	if mode == "mock" {
 		return &mockHandler{tunnels: map[string]*mockTunnel{}}

@@ -8,6 +8,7 @@
 #   --dry-run                          只打印要执行的命令，不改动这台机器（不需要 root）
 #   --force                            有租约在进行（或上一个租户还没清掉）时也照样升级
 #   --binary <文件>                    用本地的 agent 二进制，不下载（仍然校验 sha256）
+#   --no-tenant-admin                  整机租户只给普通账号（默认是管理员；重新安装会保留现有配置里的选择）
 #   --allow-virtual-for-internal-test  仅限 CloudGPU 内部测试：允许在虚拟机里安装并接单
 #
 # 做的事：
@@ -66,6 +67,7 @@ usage() {
   --dry-run                          只打印要执行的命令，不改动这台机器
   --force                            有租约在进行时也照样升级（会中断租户）
   --binary <文件>                    用本地的 agent 二进制，不下载（仍然校验 sha256）
+  --no-tenant-admin                  整机租户只给普通账号（默认是管理员）
   --allow-virtual-for-internal-test  仅限 CloudGPU 内部测试：允许在虚拟机里安装并接单
 USAGE
 }
@@ -75,12 +77,14 @@ TOKEN=""
 DRY_RUN=0
 FORCE=0
 ALLOW_VIRTUAL=0
+NO_TENANT_ADMIN=0
 LOCAL_BINARY=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) DRY_RUN=1 ;;
     --force) FORCE=1 ;;
     --allow-virtual-for-internal-test) ALLOW_VIRTUAL=1 ;;
+    --no-tenant-admin) NO_TENANT_ADMIN=1 ;;
     --binary)
       [ $# -ge 2 ] || die "--binary 后面要跟一个文件路径"
       LOCAL_BINARY="$2"; shift ;;
@@ -206,9 +210,11 @@ yaml_value() {  # yaml_value 键 文件：取顶层「键: 值」的值，去掉
   sed -n "s/^$1:[[:space:]]*//p" "$2" 2>/dev/null | head -n 1 | sed 's/^"\(.*\)"$/\1/; s/^'"'"'\(.*\)'"'"'$/\1/' || true
 }
 OLD_AGENT_ID=""
+OLD_TENANT_ADMIN=""
 if [ -f "$(p "$CONFIG_FILE")" ]; then
   [ -n "$TOKEN" ] || TOKEN="$(yaml_value supplier_token "$(p "$CONFIG_FILE")")"
   OLD_AGENT_ID="$(yaml_value agent_id "$(p "$CONFIG_FILE")")"
+  OLD_TENANT_ADMIN="$(yaml_value mac_tenant_admin "$(p "$CONFIG_FILE")")"
 fi
 if [ -z "$TOKEN" ]; then
   die "用法：curl -fsSL https://${HUB_HOST}/install-macos.sh | sudo bash -s <SUPPLIER_TOKEN>
@@ -311,6 +317,11 @@ c_green "  [ok] agent 已安装到 ${BINARY_PATH}"
 run install -d -m 700 -o root -g wheel "$CONFIG_DIR"
 VIRT_VALUE="false"
 [ "$ALLOW_VIRTUAL" = 1 ] && VIRT_VALUE="true"
+# 整机租户默认是管理员。商家关掉过（现有配置里是 false）就一直保留，升级不会悄悄改回去。
+ADMIN_VALUE="true"
+if [ "$NO_TENANT_ADMIN" = 1 ] || [ "$OLD_TENANT_ADMIN" = "false" ]; then
+  ADMIN_VALUE="false"
+fi
 {
   printf '# CloudGPU agent 配置（macOS 整机出租），由 install-macos.sh 生成；重新安装会覆盖。\n'
   printf 'hub_url: %s\n' "$HUB_URL"
@@ -318,12 +329,14 @@ VIRT_VALUE="false"
   printf 'runtime: macos\n'
   printf '# 个人商家必须整机出租；只有 CloudGPU 内部测试才会是 true。\n'
   printf 'allow_virtual: %s\n' "$VIRT_VALUE"
+  printf '# 整机租户是不是管理员（默认 true）。改成 false 并重启 agent，之后的租户只是普通账号。\n'
+  printf 'mac_tenant_admin: %s\n' "$ADMIN_VALUE"
   printf 'heartbeat_seconds: 15\n'
   if [ -n "$OLD_AGENT_ID" ]; then
     printf 'agent_id: %s\n' "$OLD_AGENT_ID"
   fi
 } | write_file "$CONFIG_FILE" 600
-c_green "  [ok] 配置已写入 ${CONFIG_FILE}（权限 600，runtime: macos，allow_virtual: ${VIRT_VALUE}）"
+c_green "  [ok] 配置已写入 ${CONFIG_FILE}（权限 600，runtime: macos，allow_virtual: ${VIRT_VALUE}，mac_tenant_admin: ${ADMIN_VALUE}）"
 
 # 日志里有租约信息：先建好并设成只有 root 能读，launchd 会接着往里追加，不改权限。
 if [ "$DRY_RUN" = 1 ] || [ ! -e "$LOG_FILE" ]; then

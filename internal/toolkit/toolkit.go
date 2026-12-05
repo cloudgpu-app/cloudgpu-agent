@@ -12,6 +12,7 @@ package toolkit
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -98,11 +99,28 @@ type Scanner struct {
 	Root string
 	// AppVersion 读 App 的 Info.plist 里的 CFBundleShortVersionString。
 	AppVersion func(infoPlist string) (string, error)
+	// Run 执行系统自带的命令（codesign、dscl、profiles），返回合并的标准输出和标准错误。
+	// 只跑 /usr/bin 下的系统程序，从不执行工具包里的第三方程序。
+	Run func(timeout time.Duration, name string, args ...string) (string, error)
 }
 
 // New 返回生产用的 Scanner：App 版本用系统自带的 /usr/bin/plutil 读（Info.plist 可能是二进制格式）。
 func New() *Scanner {
-	return &Scanner{AppVersion: plutilVersion}
+	return &Scanner{AppVersion: plutilVersion, Run: runCommand}
+}
+
+func runCommand(timeout time.Duration, name string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
+	return string(out), err
+}
+
+func (s *Scanner) run(timeout time.Duration, name string, args ...string) (string, error) {
+	if s.Run == nil {
+		return "", errors.New("no command runner")
+	}
+	return s.Run(timeout, name, args...)
 }
 
 func plutilVersion(infoPlist string) (string, error) {

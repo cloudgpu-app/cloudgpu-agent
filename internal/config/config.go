@@ -40,6 +40,10 @@ type Config struct {
 	// 只有 API 平台的虚拟机和我们自己的测试虚拟机才打开。
 	AllowVirtual bool `yaml:"allow_virtual"`
 
+	// macos 模式：整机租户是不是管理员。不写 = true（2026-12-05 起整机租户默认是管理员）；
+	// 商家写 mac_tenant_admin: false 并重启 agent 就只建普通账号。用指针区分「没写」和「写了 false」。
+	MacTenantAdmin *bool `yaml:"mac_tenant_admin,omitempty"`
+
 	// Optional persistent agent id. If blank, a new uuid is generated on
 	// first run and written back to this file so subsequent starts keep the
 	// same p2p_agent row.
@@ -56,6 +60,11 @@ func Defaults() Config {
 		IdleWindowSeconds: 60,
 		Runtime:           "docker",
 	}
+}
+
+// TenantAdmin：整机租户是不是管理员（没写配置时为 true）。
+func (c *Config) TenantAdmin() bool {
+	return c.MacTenantAdmin == nil || *c.MacTenantAdmin
 }
 
 // Load reads the yaml file at path, filling defaults for missing fields.

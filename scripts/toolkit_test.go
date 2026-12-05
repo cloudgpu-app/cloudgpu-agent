@@ -200,8 +200,13 @@ func TestToolkitFreshInstallDryRun(t *testing.T) {
 		"+ sudo chmod -R a+rX\\,o-w /opt/homebrew/lib",
 		"+ sudo chmod -R a+rX\\,o-w /Applications/Claude.app",
 		"+ sudo chmod -R a+rX\\,o-w /Applications/ComfyUI.app",
+		"+ sudo /usr/local/cloudgpu-agent/bin/cloudgpu-agent -toolkit-record\n",
 		"--dry-run 结束",
 	)
+	// 基线在清单写完之后记录（记录的是装好之后的样子）
+	if strings.Index(r.out, "-toolkit-record") < strings.Index(r.out, "+ write /Library/Application Support/CloudGPU/toolkit.json") {
+		t.Error("baseline must be recorded after the manifest is written")
+	}
 	// 不关 Gatekeeper、不改 SIP、不去隔离属性、不碰 var（商家自己的数据）、不用 root 跑 brew
 	mustNotContain(t, r, "--no-quarantine", "master-disable", "csrutil", "xattr", "/opt/homebrew/var",
 		"sudo /opt/homebrew/bin/brew", "sudo /opt/homebrew/bin/npm", "cask codex", "Anthropic")
@@ -347,7 +352,46 @@ func TestToolkitRespectsLease(t *testing.T) {
 		t.Fatalf("--force exit %d\n%s", r.code, r.out)
 	}
 	noSideEffects(t, r)
-	mustContain(t, r, "--force：有租约状态文件")
+	mustContain(t, r, "--force：有租约状态文件", "+ sudo /usr/local/cloudgpu-agent/bin/cloudgpu-agent -toolkit-record -force")
+}
+
+// --rebaseline：不装不更新，只重新记录基线；有租约时一样拒绝。
+func TestToolkitRebaseline(t *testing.T) {
+	root := t.TempDir()
+	f := fakeTree{t, root}
+	f.everything()
+	r := runToolkit(t, root, toolkitOpts{}, "--dry-run", "--rebaseline")
+	if r.code != 0 {
+		t.Fatalf("exit %d\n%s", r.code, r.out)
+	}
+	noSideEffects(t, r)
+	mustContain(t, r, "重新记录完整性基线", "+ sudo /usr/local/cloudgpu-agent/bin/cloudgpu-agent -toolkit-record\n", "--dry-run 结束")
+	mustNotContain(t, r, "/opt/homebrew/bin/brew", "/opt/homebrew/bin/npm", "+ write", "download.comfy.org")
+
+	writeClaim(t, root)
+	refusedToolkit(t, runToolkit(t, root, toolkitOpts{}, "--dry-run", "--rebaseline"), "有租约在进行")
+}
+
+// --reinstall：已装的一律重装（npm 先卸再装），ComfyUI 重新下载，最后重新记录基线。
+func TestToolkitReinstall(t *testing.T) {
+	root := t.TempDir()
+	f := fakeTree{t, root}
+	f.everything()
+	r := runToolkit(t, root, toolkitOpts{}, "--dry-run", "--reinstall")
+	if r.code != 0 {
+		t.Fatalf("exit %d\n%s", r.code, r.out)
+	}
+	noSideEffects(t, r)
+	mustContain(t, r,
+		"+ /opt/homebrew/bin/brew reinstall git\n",
+		"+ /opt/homebrew/bin/brew reinstall python@3.12\n",
+		"+ /opt/homebrew/bin/brew reinstall --cask claude\n",
+		"+ /opt/homebrew/bin/npm uninstall -g --no-fund --no-audit @anthropic-ai/claude-code\n",
+		"+ /opt/homebrew/bin/npm install -g --no-fund --no-audit @anthropic-ai/claude-code@latest",
+		"https://download.comfy.org/mac/dmg/arm64",
+		"+ sudo /usr/local/cloudgpu-agent/bin/cloudgpu-agent -toolkit-record\n",
+	)
+	mustNotContain(t, r, "brew upgrade", "跳过下载")
 }
 
 func refusedToolkit(t *testing.T, r result, why string) {
@@ -388,6 +432,8 @@ func TestToolkitCheck(t *testing.T) {
 		"[缺]   comfyui",
 		"[缺]   PATH",
 		"[缺]   manifest",
+		"[缺]   integrity",
+		"sudo /usr/local/cloudgpu-agent/bin/cloudgpu-agent -toolkit-verify",
 	)
 	mustNotContain(t, r, "+ ", "brew update")
 
@@ -397,6 +443,7 @@ func TestToolkitCheck(t *testing.T) {
 	f2.everything()
 	f2.file("/etc/paths.d/cloudgpu-homebrew", 0o644, "/opt/homebrew/bin\n/opt/homebrew/sbin\n")
 	f2.file("/Library/Application Support/CloudGPU/toolkit.json", 0o644, `{"schema":"cloudgpu_toolkit_v1","tools":[]}`)
+	f2.file("/Library/Application Support/CloudGPU/toolkit-integrity.json", 0o644, `{"schema":"cloudgpu_toolkit_integrity_v1"}`)
 	ok := runToolkit(t, root2, toolkitOpts{}, "--check")
 	if ok.code != 0 {
 		t.Fatalf("complete toolkit should pass --check: exit %d\n%s", ok.code, ok.out)

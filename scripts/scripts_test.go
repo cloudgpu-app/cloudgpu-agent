@@ -151,6 +151,7 @@ func TestInstallAcceptsAppleSilicon(t *testing.T) {
 		"+ write /etc/cloudgpu-agent/config.yaml (mode 600",
 		"runtime: macos",
 		"allow_virtual: false",
+		"mac_tenant_admin: true", // 整机租户默认是管理员
 		"+ write "+plistPath+" (mode 644",
 		"<string>app.cloudgpu.agent</string>",
 		"<string>/usr/local/cloudgpu-agent/bin/cloudgpu-agent</string>",
@@ -253,6 +254,32 @@ func TestInstallUpgradeKeepsIdentityAndRespectsLease(t *testing.T) {
 		t.Fatalf("--force exit %d\n%s", forced.code, forced.out)
 	}
 	noSideEffects(t, forced)
+}
+
+// 整机租户默认是管理员；--no-tenant-admin 关掉；商家在配置里关掉过的，升级时保留 false。
+func TestInstallTenantAdminOption(t *testing.T) {
+	r := install(t, appleSilicon, nil, testToken, "--no-tenant-admin")
+	if r.code != 0 {
+		t.Fatalf("exit %d\n%s", r.code, r.out)
+	}
+	mustContain(t, r, "mac_tenant_admin: false")
+	mustNotContain(t, r, "mac_tenant_admin: true")
+
+	root := t.TempDir()
+	cfgDir := filepath.Join(root, "etc", "cloudgpu-agent")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := "supplier_token: " + testToken + "\nruntime: macos\nmac_tenant_admin: false\nagent_id: agent-x-1\n"
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.yaml"), []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	up := install(t, appleSilicon, map[string]string{"CLOUDGPU_TEST_ROOT": root})
+	if up.code != 0 {
+		t.Fatalf("exit %d\n%s", up.code, up.out)
+	}
+	mustContain(t, up, "mac_tenant_admin: false")
+	mustNotContain(t, up, "mac_tenant_admin: true")
 }
 
 func writeClaim(t *testing.T, root string) {

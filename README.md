@@ -47,6 +47,19 @@ refuses on the same condition and never deletes user accounts. Both scripts take
 The installer refuses until `PINNED_SHA256` in the script holds the published
 digest of `cloudgpu-agent-darwin-arm64-<version>` (or `CLOUDGPU_AGENT_SHA256` is set).
 
+Whole-Mac tenants are **admins by default** (`mac_tenant_admin: true` in the
+config; `false` + agent restart, or `install-macos.sh --no-tenant-admin`, makes
+them standard users; reinstalling keeps the merchant's choice; a per-lease
+`MAC_ADMIN=0` from the hub also opts out). Because an admin can `sudo`, the
+agent re-checks the preinstalled AI toolkit right after every lease
+(`scripts/macos-ai-toolkit.sh` records the baseline via
+`cloudgpu-agent -toolkit-record`; `sudo cloudgpu-agent -toolkit-verify` prints
+every finding) and reports `mac.toolkitStatus` = `ok` | `incomplete` |
+`checking` plus `mac.toolkitMissing` in the heartbeat; the hub lists a Mac only
+on `ok`. This is tamper *detection* for obvious changes, not a security
+boundary: an admin tenant can change anything, including the agent. Details and
+limits: the merchant guide, section 3 (「退租后的全面检查」).
+
 Merchant guide (Chinese): [docs/macos-merchant.md](docs/macos-merchant.md).
 
 **macOS permissions: not yet verified on real hardware.**
@@ -60,9 +73,9 @@ Merchant guide (Chinese): [docs/macos-merchant.md](docs/macos-merchant.md).
 - Remote Login / Screen Sharing are enabled per lease with
   `launchctl enable` + `bootstrap` of the system plists (not `systemsetup`, which
   needs Full Disk Access on macOS 13+). The agent refuses to deliver unless ports
-  22 and 5900 are listening, so a failure is visible. Whether a **non-admin**
-  tenant can authenticate to Screen Sharing by default is an open acceptance
-  item (see the plan §6).
+  22 and 5900 are listening, so a failure is visible. Whether a tenant can
+  authenticate to Screen Sharing by default (admin by default; standard user
+  when the merchant opts out) is an open acceptance item (see the plan §6).
 - `sysadminctl -addUser` without `-adminUser` gives the tenant no SecureToken;
   that matters only with FileVault on (the guide asks for FileVault off).
 - No interactive TCC prompt is expected (a daemon has no UI and the bridge only

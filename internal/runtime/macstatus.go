@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"errors"
+	"fmt"
 	"log"
 	"math"
 	"sort"
@@ -49,8 +50,14 @@ type MacStatus struct {
 	OrphanPending bool      `json:"orphan_pending"` // 上一个进程留下的租户还没删掉
 	Procs         []MacProc `json:"procs"`          // 租户自己的进程（最多 maxProcs 条），没有为 []
 	// Toolkit 是预装 AI 工具包里就绪的工具（固定工具名 + 版本），没有为 []。
-	// 后台每小时检测一次，心跳只读缓存（见 toolkitSnapshot）。
+	// 后台检查，心跳只读缓存（见 toolkitSnapshot）。
 	Toolkit []toolkit.Item `json:"toolkit"`
+	// ToolkitStatus：ok（可以上架）| incomplete（不能上架，原因见 ToolkitMissing）|
+	// checking（退租后的全面检查或启动后的第一次检查还没做完，先不上架）。
+	ToolkitStatus string `json:"toolkitStatus"`
+	// ToolkitMissing：没就绪的工具名（固定工具名）、integrity、check-failed、persistence:<…>；
+	// ok 和 checking 时为 []。
+	ToolkitMissing []string `json:"toolkitMissing"`
 }
 
 // MacProc 是一条租户进程：CPU 占用和裁剪过的命令名，给 hub 查挖矿之类的滥用。
@@ -69,7 +76,8 @@ type ToolkitRefresher interface {
 	RefreshToolkit()
 }
 
-// toolkitInterval：工具包多久重新检测一次。装 / 升级工具是商家偶尔做的事，一小时足够。
+// toolkitInterval：没有租约时工具包多久重新检查一次。装 / 升级工具是商家偶尔做的事，一小时足够；
+// 退租后不等这个间隔，马上检查。
 const toolkitInterval = time.Hour
 
 const (
@@ -87,7 +95,7 @@ func (m *macHandler) MacStatus() MacStatus {
 		if st.Procs == nil {
 			st.Procs = []MacProc{}
 		}
-		st.Toolkit = m.toolkitSnapshot()
+		m.toolkitSnapshot(&st)
 		return st
 	}
 	st := m.statusLocked()
@@ -108,50 +116,174 @@ func (m *macHandler) MacStatus() MacStatus {
 		m.lastStatus = st
 	}
 	m.statusMu.Unlock()
-	st.Toolkit = m.toolkitSnapshot()
+	m.toolkitSnapshot(&st)
 	return st
 }
 
-// RefreshToolkit 在后台重新检测一次预装工具包；已经在检测就不重复起。不阻塞。
-func (m *macHandler) RefreshToolkit() {
+// RefreshToolkit 在后台重新检查一次预装工具包；已经在检查就不重复起。不阻塞。
+// agent 启动时调一次，之后由心跳每小时（或基线 / 清单文件变了时）触发。
+func (m *macHandler) RefreshToolkit() { m.requestToolkitCheck(false) }
+
+// toolkitPin 在开租、建租户账号之前钉住完整性基线（管理员租户能改磁盘上的那份）。调用方持有 m.mu。
+// 上一次退租后的核对还没了结（Taint 还在）时，继续钉那份更早的、可信的基线。
+func (m *macHandler) toolkitPin() {
+	if m.readRecord == nil {
+		return
+	}
+	disk := m.readRecord()
 	m.tkMu.Lock()
-	if m.tkBusy || m.toolkitScan == nil {
+	defer m.tkMu.Unlock()
+	use, _, resolved := toolkit.ChooseRecord(disk, m.tkTaint)
+	if resolved {
+		m.tkTaint = nil
+	}
+	m.tkPin, m.tkPinned = use, true
+}
+
+// toolkitAfterLease 在租户账号删掉之后调用（调用方持有 m.mu）：记下退租那一刻的基线，
+// 心跳马上改报 checking，并在后台起一次全面检查。usePin=false 时（上一个进程留下的租户）
+// 没有开租时钉住的基线，只能按磁盘上的比对。
+func (m *macHandler) toolkitAfterLease(usePin bool) {
+	var atRelease []byte
+	if m.readRecord != nil {
+		atRelease = m.readRecord()
+	}
+	m.tkMu.Lock()
+	if usePin && m.tkPinned {
+		m.tkTaint = &toolkit.Taint{Pinned: m.tkPin, AtRelease: atRelease}
+	}
+	m.tkPin, m.tkPinned = nil, false
+	m.tkPostLease = true
+	m.tkGen++
+	m.tkMu.Unlock()
+	m.requestToolkitCheck(true)
+}
+
+// requestToolkitCheck 起一次后台检查。正在检查时：退租后的检查（afterLease）排在这次后面再跑一次
+// （正在跑的那次可能是退租之前开始的）；普通的刷新直接跳过。
+func (m *macHandler) requestToolkitCheck(afterLease bool) {
+	m.tkMu.Lock()
+	if m.toolkitCheck == nil {
+		m.tkMu.Unlock()
+		return
+	}
+	if m.tkBusy {
+		if afterLease {
+			m.tkPending = true
+		}
 		m.tkMu.Unlock()
 		return
 	}
 	m.tkBusy = true
 	m.tkMu.Unlock()
-	go func() {
-		items := []toolkit.Item{}
-		defer func() {
-			if r := recover(); r != nil {
-				// 检测出错不能拖垮 agent：保留上一次的结果，一小时后再试。
-				log.Printf("[runtime/macos] toolkit scan panicked: %v", r)
-				m.tkMu.Lock()
-				m.tkAt, m.tkBusy = m.now(), false
-				m.tkMu.Unlock()
-			}
-		}()
-		if got := m.toolkitScan(); got != nil {
-			items = got
-		}
-		m.tkMu.Lock()
-		m.tkItems, m.tkAt, m.tkBusy = items, m.now(), false
-		m.tkMu.Unlock()
-		log.Printf("[runtime/macos] toolkit: %d tools ready", len(items))
-	}()
+	go m.toolkitLoop()
 }
 
-// toolkitSnapshot 给心跳：回最近一次检测的结果（拷贝），过期了就在后台起一次新检测，自己不等。
-func (m *macHandler) toolkitSnapshot() []toolkit.Item {
+// toolkitLoop 在后台检查，直到没有排队的退租后检查为止。
+func (m *macHandler) toolkitLoop() {
+	for {
+		m.tkMu.Lock()
+		gen, taint := m.tkGen, m.tkTaint
+		m.tkPending = false
+		m.tkMu.Unlock()
+
+		var stamp string
+		if m.recordStamp != nil {
+			stamp = m.recordStamp()
+		}
+		var disk []byte
+		if m.readRecord != nil {
+			disk = m.readRecord()
+		}
+		use, tampered, resolved := toolkit.ChooseRecord(disk, taint)
+		in := toolkit.CheckInput{Record: use, RecordTampered: tampered, ExcludeUser: m.currentTenant(), Self: m.selfFiles}
+		res := m.runToolkitCheck(in)
+
+		m.tkMu.Lock()
+		m.tkRes, m.tkAt, m.tkStamp = res, m.now(), stamp
+		if resolved && m.tkTaint == taint {
+			m.tkTaint = nil
+		}
+		if m.tkGen == gen {
+			// 这次检查是在最近一次退租之后开始的：退租后的检查做完了。
+			m.tkPostLease = false
+		}
+		again := m.tkPending
+		if !again {
+			m.tkBusy = false
+		}
+		m.tkMu.Unlock()
+		log.Printf("[runtime/macos] toolkit: status=%s ready=%d missing=%v", res.Status, len(res.Items), res.Missing)
+		for _, d := range res.Details {
+			log.Printf("[runtime/macos] toolkit: %s", d)
+		}
+		if !again {
+			return
+		}
+	}
+}
+
+// runToolkitCheck 跑一次检查；出错（panic）不能拖垮 agent，也不能沿用上一次的 ok：当 incomplete。
+func (m *macHandler) runToolkitCheck(in toolkit.CheckInput) (res toolkit.Result) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[runtime/macos] toolkit check panicked: %v", r)
+			m.tkMu.Lock()
+			items := append([]toolkit.Item{}, m.tkRes.Items...)
+			m.tkMu.Unlock()
+			res = toolkit.FailedResult(items, fmt.Sprintf("检查出错：%v", r))
+		}
+	}()
+	res = m.toolkitCheck(in)
+	if res.Items == nil {
+		res.Items = []toolkit.Item{}
+	}
+	if res.Missing == nil {
+		res.Missing = []string{}
+	}
+	if res.Status != toolkit.StatusOK && res.Status != toolkit.StatusIncomplete {
+		res.Status = toolkit.StatusIncomplete
+	}
+	if res.Status == toolkit.StatusOK && len(res.Missing) > 0 {
+		res.Status = toolkit.StatusIncomplete
+	}
+	return res
+}
+
+// currentTenant：检查开始时还在的当前租户（只在检查和开租撞在一起时有），不当成新账号报。
+func (m *macHandler) currentTenant() string {
+	m.statusMu.Lock()
+	defer m.statusMu.Unlock()
+	if m.lastStatus.Tenant != nil {
+		return *m.lastStatus.Tenant
+	}
+	return ""
+}
+
+// toolkitSnapshot 给心跳：最近一次检查的结果（拷贝）。没检查过、或退租后的检查还没做完，状态报 checking。
+// 没有租约时，结果过期（一小时）或基线 / 清单文件变了，就在后台起一次新检查，自己不等。
+// 有租约时不起：检查要读整个工具目录、跑 codesign，不占租户的机器；退租后马上会全面检查。
+func (m *macHandler) toolkitSnapshot(st *MacStatus) {
+	leased := st.ClaimID != nil
 	m.tkMu.Lock()
 	stale := m.tkAt.IsZero() || m.now().Sub(m.tkAt) >= toolkitInterval
-	items := append([]toolkit.Item{}, m.tkItems...)
+	lastStamp := m.tkStamp
+	st.Toolkit = append([]toolkit.Item{}, m.tkRes.Items...)
+	if m.tkAt.IsZero() || m.tkPostLease {
+		st.ToolkitStatus, st.ToolkitMissing = toolkit.StatusChecking, []string{}
+	} else {
+		st.ToolkitStatus, st.ToolkitMissing = m.tkRes.Status, append([]string{}, m.tkRes.Missing...)
+	}
 	m.tkMu.Unlock()
+	if leased {
+		return
+	}
+	if !stale && m.recordStamp != nil && m.recordStamp() != lastStamp {
+		stale = true
+	}
 	if stale {
 		m.RefreshToolkit()
 	}
-	return items
 }
 
 // cacheStatusLocked 在每次改状态之后刷新快照（不含进程列表），心跳拿不到锁时用。调用方持有 m.mu。
@@ -164,7 +296,8 @@ func (m *macHandler) cacheStatusLocked() {
 }
 
 func (m *macHandler) statusLocked() MacStatus {
-	st := MacStatus{OrphanPending: m.orphan, Procs: []MacProc{}, Toolkit: []toolkit.Item{}}
+	st := MacStatus{OrphanPending: m.orphan, Procs: []MacProc{}, Toolkit: []toolkit.Item{},
+		ToolkitStatus: toolkit.StatusChecking, ToolkitMissing: []string{}}
 	if c := m.claim; c != nil {
 		id := c.ClaimID
 		st.ClaimID = &id

@@ -38,11 +38,11 @@
 
 set -euo pipefail
 
-AGENT_VERSION="0.2.1"   # 发新版时和下面的 AGENT_SHA256 一起改
+AGENT_VERSION="0.3.0"   # 发新版时和下面的 AGENT_SHA256 一起改
 # 上面这个版本的 agent 能不能用设备凭据 / 批量注册码（register 带 agent-credential）。
 # 0.2.1 不能：它只认 supplier_token，拿到只有 enroll_key / agent_secret 的配置直接起不来。
 # 换成带设备凭据的版本（0.3.0 及以后）时，和 AGENT_VERSION / AGENT_SHA256 一起改成 1。
-AGENT_SUPPORTS_CREDENTIAL=0
+AGENT_SUPPORTS_CREDENTIAL=1
 HUB_HOST="cloudgpu.app"
 # Binary hosted as a static file on our own HK server via nginx /releases/.
 # No GitHub repo dependency. Override with CLOUDGPU_AGENT_URL for testing.
@@ -292,7 +292,7 @@ AGENT_FILE="cloudgpu-agent-${ARCH_TAG}-${AGENT_VERSION}"
 DL_URL="${AGENT_URL_BASE}/${AGENT_FILE}"
 
 # 发新版 agent 时同步改这里和上面的 AGENT_VERSION（sha256sum 解压后的二进制）。
-AGENT_SHA256="${CLOUDGPU_AGENT_SHA256:-8d6170f95c5b0eb6aa3d1f69d48b2c706957d695f72b18981323e81f9023eea7}"
+AGENT_SHA256="${CLOUDGPU_AGENT_SHA256:-0e7c81dc13c0db9c25f20adc99e01d9975b23c85df2d83390e94457072fc1c40}"
 # 国内机房到 Cloudflare 的 TLS 时好时坏（2026-10-23 实测：一次 10 秒下完、一次 60 秒断掉），
 # 所以先走 dl.cloudgpu.app:7002（HTTPS、直连源站、不经过 Cloudflare），再走主域名，最后走明文直连；
 # 每一条都校验 sha256，明文下载也无妨。

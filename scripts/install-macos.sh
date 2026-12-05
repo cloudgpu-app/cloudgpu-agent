@@ -43,7 +43,7 @@ AGENT_VERSION="0.3.0"   # 发新版时和下面的 PINNED_SHA256 一起改
 AGENT_SUPPORTS_CREDENTIAL=1
 # darwin-arm64 二进制解压后的 sha256。还没发布时留空：留空就拒绝安装（未知的事实不能当成已知）。
 # 发布时：shasum -a 256 cloudgpu-agent-darwin-arm64-<版本>，填到这里。
-PINNED_SHA256=""
+PINNED_SHA256="f08cc56e8e856a60a42b910ef4bec4e4830fbdb3d6d2a6edb714e7e0c3894198"
 ARCH_TAG="darwin-arm64"
 HUB_HOST="cloudgpu.app"
 HUB_URL="${CLOUDGPU_HUB_URL:-wss://${HUB_HOST}/api/p2p/ws}"

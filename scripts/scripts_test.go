@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -219,9 +220,38 @@ func TestInstallVirtualOnlyWithInternalFlag(t *testing.T) {
 	mustContain(t, r, "allow_virtual: true", "警告", "只用于 CloudGPU 内部测试", "+ launchctl bootstrap system "+plistPath)
 }
 
+// 脚本里没有写校验值（还没发布）时拒绝安装：用一份把 PINNED_SHA256 清空的拷贝测，不依赖当前是否已发布。
 func TestInstallRefusesWithoutPublishedDigest(t *testing.T) {
-	r := install(t, appleSilicon, map[string]string{"CLOUDGPU_AGENT_SHA256": ""}, testToken)
+	b, err := os.ReadFile("install-macos.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	re := regexp.MustCompile(`(?m)^PINNED_SHA256="[0-9a-f]*"$`)
+	if !re.Match(b) {
+		t.Fatal("install-macos.sh: PINNED_SHA256= line not found")
+	}
+	script := filepath.Join(t.TempDir(), "install-macos.sh")
+	if err := os.WriteFile(script, re.ReplaceAll(b, []byte(`PINNED_SHA256=""`)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r := runScript(t, script, appleSilicon, map[string]string{"CLOUDGPU_AGENT_SHA256": "", "CLOUDGPU_TEST_ROOT": t.TempDir()}, testToken)
 	refused(t, r, "还没有发布校验值")
+}
+
+// 已发布的校验值必须是 64 位小写十六进制（发版时手填，填错会让所有 Mac 装不上）。
+func TestPublishedDigestsWellFormed(t *testing.T) {
+	for file, pat := range map[string]string{
+		"install-macos.sh": `(?m)^PINNED_SHA256="([0-9a-f]{64})?"$`,
+		"install.sh":       `(?m)^AGENT_SHA256="\$\{CLOUDGPU_AGENT_SHA256:-[0-9a-f]{64}\}"$`,
+	} {
+		b, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !regexp.MustCompile(pat).Match(b) {
+			t.Fatalf("%s: digest line malformed", file)
+		}
+	}
 }
 
 func TestInstallRefusesBadToken(t *testing.T) {

@@ -3,6 +3,7 @@ package scripts
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -118,23 +119,25 @@ func TestMacToolkitWithoutAdminUserExits3(t *testing.T) {
 // ---- Linux install.sh -------------------------------------------------------
 
 // linuxConfig 只跑 install.sh 的参数解析和配置生成（CLOUDGPU_TEST_CONFIG_ONLY），不需要 root、不动机器。
-// supportsCredential = true 时用一份把 AGENT_SUPPORTS_CREDENTIAL 改成 1 的拷贝（模拟换上新版 agent 之后）。
+// 用一份把 AGENT_SUPPORTS_CREDENTIAL 改成指定值的拷贝：false 模拟打包的是不支持凭据的老 agent（0.2.1），
+// true 模拟带凭据的新 agent（0.3.0 起）。不依赖脚本里当前写的是哪个值。
 func linuxConfig(t *testing.T, root string, supportsCredential bool, args ...string) result {
 	t.Helper()
-	script := "install.sh"
+	b, err := os.ReadFile("install.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	re := regexp.MustCompile(`(?m)^AGENT_SUPPORTS_CREDENTIAL=[01]$`)
+	if !re.Match(b) {
+		t.Fatal("install.sh: AGENT_SUPPORTS_CREDENTIAL= line not found")
+	}
+	want := "AGENT_SUPPORTS_CREDENTIAL=0"
 	if supportsCredential {
-		b, err := os.ReadFile("install.sh")
-		if err != nil {
-			t.Fatal(err)
-		}
-		src := string(b)
-		if !strings.Contains(src, "\nAGENT_SUPPORTS_CREDENTIAL=0\n") {
-			t.Fatal("install.sh: AGENT_SUPPORTS_CREDENTIAL=0 line not found")
-		}
-		script = filepath.Join(t.TempDir(), "install.sh")
-		if err := os.WriteFile(script, []byte(strings.Replace(src, "\nAGENT_SUPPORTS_CREDENTIAL=0\n", "\nAGENT_SUPPORTS_CREDENTIAL=1\n", 1)), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		want = "AGENT_SUPPORTS_CREDENTIAL=1"
+	}
+	script := filepath.Join(t.TempDir(), "install.sh")
+	if err := os.WriteFile(script, re.ReplaceAll(b, []byte(want)), 0o755); err != nil {
+		t.Fatal(err)
 	}
 	if root == "" {
 		root = t.TempDir()
@@ -152,7 +155,7 @@ func TestLinuxTokenWithTrailingName(t *testing.T) {
 }
 
 func TestLinuxEnrollNeedsNewAgent(t *testing.T) {
-	// 现在打包的 0.2.1 不支持注册码：拒绝，而不是装一个起不来的 agent
+	// 打包的 agent 不支持注册码（0.2.1）时：拒绝，而不是装一个起不来的 agent
 	r := linuxConfig(t, "", false, "--enroll", testEnrollKey, "--yes")
 	if r.code == 0 {
 		t.Fatalf("expected refusal\n%s", r.out)
